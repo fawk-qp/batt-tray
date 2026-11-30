@@ -69,14 +69,16 @@ No managed runtime, no GUI toolkit on Linux (raw libdbus + StatusNotifierItem), 
 # Linux:   /usr/bin/time -v batt-tray-linux-cpp   # "Maximum resident set size"
 ```
 
-Tracked in issue: fill this table after measuring on real hardware.
+Measured on Windows 11 (10.0.26300) x64, idle tray, no devices connected:
 
-| Binary | OS | RAM (working set) | Binary size |
-| :--- | :--- | :--- | :--- |
-| `batt-tray-win-cpp.exe` | Windows | _TBD_ | _TBD_ |
-| `batt-tray-win-rust.exe` | Windows | _TBD_ | _TBD_ |
-| `batt-tray-linux-cpp` | Linux | _TBD_ | _TBD_ |
-| `batt-tray-linux-rust` | Linux | _TBD_ | _TBD_ |
+| Binary | OS | RAM (working set) | Private bytes | Binary size |
+| :--- | :--- | :--- | :--- | :--- |
+| `batt-tray-win-rust.exe` | Windows 11 x64 | **4.23 MB** | 2.98 MB | 273 KB (280,064 B) |
+| `batt-tray-win-cpp.exe` | Windows | _pending_ | _pending_ | _pending_ |
+| `batt-tray-linux-cpp` | Linux | _pending Linux test_ | — | _pending_ |
+| `batt-tray-linux-rust` | Linux | _pending Linux test_ | — | _pending_ |
+
+Reproduce on Windows: Task Manager → Details → `batt-tray-win-*.exe` → Memory (or `Get-Process batt-tray-win-rust | select WorkingSet64`). On Linux: `/usr/bin/time -v batt-tray-linux-cpp` → "Maximum resident set size".
 
 ## Supported devices
 
