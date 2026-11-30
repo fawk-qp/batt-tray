@@ -1,8 +1,14 @@
 # batt-tray
 
+> **What it is:** a tiny tray utility that shows battery level for wireless mice, keyboards and headphones.
+> **Why:** replaces vendor bloatware — one tray icon per device kind, a few MB of RAM, zero runtime dependencies.
+> **Run it:** Windows `scoop install batt-tray/batt-tray` (or `build.bat`); Linux `./linux/build.sh` then `batt-tray-linux-cpp`.
+
+[![Build Release Binaries](https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml/badge.svg)](https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml)
+
 Small tray utility that shows battery level for wireless mice, keyboards and headphones. One tray icon per device kind; right-click for refresh, autostart and exit.
 
-- Windows: `NOTIFYICONDATA` icons drawn with GDI. Battery comes from PnP `DEVPKEY_Bluetooth_Battery`, BLE GATT (`0x180F` / `0x2A19`), and 2.4 GHz vendor HID protocols (Logitech HID++ 2.0, Razer, CompX/VGN).
+- Windows: `NOTIFYICONDATA` icons drawn with GDI/D2D. Battery comes from PnP `DEVPKEY_Bluetooth_Battery`, BLE GATT (`0x180F` / `0x2A19`), and 2.4 GHz vendor HID protocols (Logitech HID++ 2.0, Razer, CompX17/CompX20). Custom VID/PID mappings can be added via `%LOCALAPPDATA%\BattTray\devices.tsv` (see `packaging/devices.example.tsv`; inspect HID devices with `--dump-hid`).
 - Linux: `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over raw libdbus, no GTK/Qt. Works on KDE, GNOME AppIndicator, Waybar/Hyprland/Sway, XFCE. Supports UPower, BlueZ, `hidpp_battery_*`, and Apple Continuity BLE (`0x004C`).
 
 Hiding empty slots on Windows can be toggled from the tray menu (keeps one anchor icon when nothing is connected), and low-battery alerts (`<=15%` / `<=5%`) can be muted per session or in the menu. Disconnected devices stay in a small history file (`~/.local/state/batt-tray/history.tsv` on Linux, `%LOCALAPPDATA%\BattTray` on Windows) and can be dropped from the tray menu. It is plaintext, you can just delete it.
@@ -53,3 +59,43 @@ gh attestation verify batt-tray-win-rust.exe -R fawk-qp/batt-tray
 ```
 
 `gh attestation verify` is the part that actually proves where the binary came from.
+
+## Memory footprint
+
+No managed runtime, no GUI toolkit on Linux (raw libdbus + StatusNotifierItem), statically linked MSVC build on Windows (`/MT`, `/O1 /Os`). Expected footprint is single-digit MB — **formal measurements are pending**; reproduce with:
+
+```
+# Windows: Task Manager → Details → batt-tray-win-*.exe → Memory
+# Linux:   /usr/bin/time -v batt-tray-linux-cpp   # "Maximum resident set size"
+```
+
+Tracked in issue: fill this table after measuring on real hardware.
+
+| Binary | OS | RAM (working set) | Binary size |
+| :--- | :--- | :--- | :--- |
+| `batt-tray-win-cpp.exe` | Windows | _TBD_ | _TBD_ |
+| `batt-tray-win-rust.exe` | Windows | _TBD_ | _TBD_ |
+| `batt-tray-linux-cpp` | Linux | _TBD_ | _TBD_ |
+| `batt-tray-linux-rust` | Linux | _TBD_ | _TBD_ |
+
+## Supported devices
+
+Battery sources, verified against the code:
+
+- **Generic:** PnP `DEVPKEY_Bluetooth_Battery` (Windows), BLE GATT `0x180F`/`0x2A19`, UPower, BlueZ, `hidpp_battery_*` sysfs (Linux), Apple Continuity BLE `0x004C` (Linux, `--airpods-ble`).
+- **Vendor HID 2.4 GHz:** Logitech HID++ 2.0, Razer (HID++ 91), CompX17, CompX20 — VID/PID tables in `windows/cpp/vendor_hid.cpp` / `windows/rust/src/vendor_hid.rs`.
+
+Known devices compiled into the binary:
+
+| Vendor | Protocol | Devices |
+| :--- | :--- | :--- |
+| Razer | `razer91` | Viper V2/V3 Pro, DeathAdder V3 Pro, Basilisk V3 Pro, Cobra Pro, Naga V2 Pro, Viper/DeathAdder V3 HyperSpeed, Viper Ultimate, DeathAdder V2 Pro, Basilisk Ultimate, Orochi V2, BlackWidow V3 Pro (keyboard) |
+| CompX17 | `compx17` | VGN Dragonfly F1 Pro, VGN F2 Pro Max, VXE R1 Pro Max, VXE R1 SE+, VXE MAD R, ATK F1/A9/X1 Ultimate, Zaopin Z2 Mini, Scyrox V8, Dareu A950 |
+| CompX20 | `compx20` | Aula F75 (keyboard) |
+| Logitech | `hidpp` | any HID++ 2.0 device (Bolt/unifying receivers) |
+
+Custom VID/PID mappings: `%LOCALAPPDATA%\BattTray\devices.tsv` on Windows — template and format in `packaging/devices.example.tsv`; inspect devices with `--dump-hid`.
+
+## Screenshots
+
+Tray-icon screenshots are not in the repo yet — drop them into `docs/screenshots/` (e.g. `docs/screenshots/tray-windows.png`, `docs/screenshots/tray-linux.png`) and reference them here.
