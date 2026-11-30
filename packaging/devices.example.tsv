@@ -1,0 +1,15 @@
+# BattTray custom HID device mapping (%LOCALAPPDATA%\BattTray\devices.tsv)
+# Encoding: UTF-8 (max 64 KB). Lines starting with # are comments.
+# Format (6 TAB-separated columns):
+# vid<TAB>pid<TAB>protocol<TAB>slot<TAB>param<TAB>name
+#
+# Allowed protocols: hidpp, razer91, compx17, compx20
+# Allowed slots:     mouse, keyboard, headset (or - for protocol default)
+# param:             razer91 txId (e.g. 0x1F or 0x3F), hidpp (receiver / direct), or -
+#
+# Run `batt-tray-win-rust.exe --dump-hid` (or batt-tray-win-cpp.exe) to inspect VID/PID.
+#
+# 046D	C548	hidpp	-	receiver	Logitech Bolt Receiver
+# 1532	00C0	razer91	mouse	0x1F	Razer Viper V3 Pro
+# 373B	101B	compx17	mouse	-	ATK X1 Ultimate
+# 3554	FA09	compx20	keyboard	-	Aula F75

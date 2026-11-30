@@ -1,10 +1,12 @@
 #include "icon.hpp"
 #include "scanner.hpp"
 #include "tray.hpp"
+#include "vendor_hid.hpp"
 
 #include <dbt.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
+#include <shellapi.h>
 
 #include <atomic>
 #include <cstring>
@@ -143,6 +145,8 @@ AppContext* g_app = nullptr;
 void HandleTrayMenuCommand(HWND hwnd, UINT cmd) {
     switch (cmd) {
         case IDM_REFRESH:
+            ResetVendorHidNegativeCache();
+            g_app->tray.InvalidateIcons();
             if (g_app->scanEvent) SetEvent(g_app->scanEvent);
             return;
         case IDM_HIDE_OFFLINE:
@@ -153,6 +157,9 @@ void HandleTrayMenuCommand(HWND hwnd, UINT cmd) {
             return;
         case IDM_AUTOSTART:
             TrayManager::ToggleAutostart();
+            return;
+        case IDM_OPEN_SETTINGS_DIR:
+            TrayManager::OpenSettingsDir(hwnd);
             return;
         case IDM_EXIT:
             DestroyWindow(hwnd);
@@ -259,6 +266,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DEVICECHANGE:
             if (wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) {
+                ResetVendorHidNegativeCache();
                 SetCoalescableTimer(hwnd, kTimerDebounce, kDebounceMs, nullptr, kCoalesceToleranceMs);
             }
             return 0;
@@ -278,9 +286,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
-            g_app->tray.ReaddIcons();
+            g_app->tray.InvalidateIcons();
+            g_app->tray.SyncIcons();
             TrimIdleWorkingSet();
             return 0;
+
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                ResetVendorHidNegativeCache();
+                if (g_app) {
+                    g_app->tray.InvalidateIcons();
+                    if (g_app->scanEvent) SetEvent(g_app->scanEvent);
+                }
+                return TRUE;
+            }
+            break;
 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerDebounce);
@@ -298,9 +318,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+bool HasCliFlag(const wchar_t* flag) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    bool found = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::wcscmp(argv[i], flag) == 0) {
+            found = true;
+            break;
+        }
+    }
+    LocalFree(argv);
+    return found;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    if (HasCliFlag(L"--dump-hid")) {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        DumpHidDevices();
+        return 0;
+    }
+
     ApplyProcessHardeningAndEcoMode();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

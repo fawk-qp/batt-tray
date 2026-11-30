@@ -99,7 +99,7 @@ pub fn classify_device(name: &str, icon_hint: &str, cod: u32) -> DeviceKind {
         "keyboard", "kbd", "keychron", "nuphy", "akko", "wooting", "anne pro", "rk61", "rk84",
         "mx keys", "k380", "k780", "k850", "ergo k860", "wave keys", "pop keys", "craft",
         "g915", "g715", "apex pro", "blackwidow", "huntsman",
-        "magic keyboard", "клавиатур",
+        "magic keyboard", "aula f", "клавиатур",
     ] {
         if low.contains(kw) {
             return DeviceKind::Keyboard;
@@ -110,7 +110,8 @@ pub fn classify_device(name: &str, icon_hint: &str, cod: u32) -> DeviceKind {
         "mouse", "mx master", "mx anywhere", "g pro", "pro wireless", "superlight",
         "g305", "g304", "g502", "g603", "g604", "g703", "g903",
         "viper", "deathadder", "basilisk", "orochi", "aerox", "lamzu", "pulsar",
-        "attack shark", "vgn", "m720", "m705", "m650", "lift", "ergo m575",
+        "attack shark", "vgn", "vxe r1", "vxe mad", "atk f1", "atk x1", "atk a9",
+        "zaopin", "scyrox", "dareu a950", "m720", "m705", "m650", "lift", "ergo m575",
         "pebble", "trackball", "мышь",
     ] {
         if low.contains(kw) {

@@ -17,9 +17,9 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tray::{
-    toggle_autostart, TrayManager, IDM_AUTOSTART, IDM_DISCONNECT_BASE, IDM_EXIT,
-    IDM_HIDE_OFFLINE, IDM_HIST_CLEAR, IDM_LOW_BATTERY_ALERT, IDM_REFRESH, WM_APP_SCAN_DONE,
-    WM_APP_TRAY,
+    open_settings_dir, toggle_autostart, TrayManager, IDM_AUTOSTART, IDM_DISCONNECT_BASE,
+    IDM_EXIT, IDM_HIDE_OFFLINE, IDM_HIST_CLEAR, IDM_LOW_BATTERY_ALERT, IDM_OPEN_SETTINGS_DIR,
+    IDM_REFRESH, WM_APP_SCAN_DONE, WM_APP_TRAY,
 };
 use win32::*;
 
@@ -96,8 +96,10 @@ fn worker_loop(hwnd: SendPtr, stop: SendPtr, scan: SendPtr, pending: Arc<Mutex<[
 unsafe fn handle_menu_cmd(hwnd: HWND, cmd: usize) -> bool {
     match cmd {
         IDM_REFRESH => {
+            vendor_hid::reset_negative_cache();
             APP.with(|cell| {
-                if let Some(app) = cell.borrow().as_ref() {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.tray.invalidate_icons();
                     SetEvent(app.scan_event);
                 }
             });
@@ -121,6 +123,10 @@ unsafe fn handle_menu_cmd(hwnd: HWND, cmd: usize) -> bool {
         }
         IDM_AUTOSTART => {
             toggle_autostart();
+            true
+        }
+        IDM_OPEN_SETTINGS_DIR => {
+            open_settings_dir(hwnd);
             true
         }
         IDM_EXIT => {
@@ -169,7 +175,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let taskbar_recreated = APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             if app.msg_taskbar_created != 0 && msg == app.msg_taskbar_created {
-                app.tray.readd_icons();
+                app.tray.on_taskbar_created();
                 trim_idle_working_set();
                 return true;
             }
@@ -213,6 +219,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DEVICECHANGE => {
             if wparam == DBT_DEVNODES_CHANGED || wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE {
+                vendor_hid::reset_negative_cache();
                 SetCoalescableTimer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS, null(), COALESCE_TOLERANCE_MS);
             }
             0
@@ -241,11 +248,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.tray.readd_icons();
+                    app.tray.invalidate_icons();
+                    app.tray.sync_icons();
                     trim_idle_working_set();
                 }
             });
             0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                vendor_hid::reset_negative_cache();
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.tray.invalidate_icons();
+                        SetEvent(app.scan_event);
+                    }
+                });
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_DEBOUNCE);
@@ -265,17 +286,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--dump-hid") {
+        unsafe {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            vendor_hid::dump_hid_devices();
+        }
+        return;
+    }
+
     unsafe {
         apply_hardening_and_eco_mode();
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let com_hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
         let mutex_name = to_wide("Local\\BattTraySingleInstance");
         let single_mutex = CreateMutexW(null_mut(), 0, mutex_name.as_ptr());
         if single_mutex.is_null() {
+            if com_hr >= 0 { CoUninitialize(); }
             return;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(single_mutex);
+            if com_hr >= 0 { CoUninitialize(); }
             return;
         }
 
@@ -297,6 +329,7 @@ fn main() {
         };
         if RegisterClassExW(&wc) == 0 {
             CloseHandle(single_mutex);
+            if com_hr >= 0 { CoUninitialize(); }
             return;
         }
 
@@ -309,6 +342,7 @@ fn main() {
             if !stop_event.is_null() { CloseHandle(stop_event); }
             if !scan_event.is_null() { CloseHandle(scan_event); }
             CloseHandle(single_mutex);
+            if com_hr >= 0 { CoUninitialize(); }
             return;
         }
 
@@ -344,5 +378,8 @@ fn main() {
         CloseHandle(stop_event);
         CloseHandle(scan_event);
         CloseHandle(single_mutex);
+        if com_hr >= 0 {
+            CoUninitialize();
+        }
     }
 }

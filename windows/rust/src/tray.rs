@@ -1,9 +1,10 @@
 use crate::alert_tracker::{AlertLevel, AlertTracker};
 use crate::device::{DeviceEntry, DeviceState, SLOT_SPECS};
-use crate::history::DeviceHistory;
+use crate::history::{is_reparse_point, DeviceHistory};
 use crate::icon::{create_battery_tray_icon, get_taskbar_icon_size, is_taskbar_light_theme};
 use crate::win32::*;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -15,6 +16,7 @@ pub const IDM_AUTOSTART: usize = 2002;
 pub const IDM_EXIT: usize = 2003;
 pub const IDM_HIDE_OFFLINE: usize = 2004;
 pub const IDM_LOW_BATTERY_ALERT: usize = 2005;
+pub const IDM_OPEN_SETTINGS_DIR: usize = 2006;
 pub const IDM_HIST_CLEAR: usize = 2010;
 pub const IDM_HIST_DEL_BASE: usize = 2100;
 pub const IDM_DISCONNECT_BASE: usize = 2200;
@@ -172,26 +174,30 @@ impl TrayManager {
         mgr
     }
 
-    pub fn readd_icons(&mut self) {
+    pub fn on_taskbar_created(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
         self.light_theme = is_taskbar_light_theme();
-        let icon_size = get_taskbar_icon_size();
-        let online = [self.states[0].online, self.states[1].online, self.states[2].online];
-        let vis = compute_slot_visibility(online, self.hide_offline, self.anchor_slot);
-        self.anchor_slot = vis.anchor_slot;
         for i in 0..3 {
-            if !vis.visible[i] {
-                continue;
-            }
-            let tip = if vis.anchor_mode && i == vis.anchor_slot {
-                ANCHOR_TOOLTIP.to_string()
-            } else {
-                format_tooltip(SLOT_SPECS[i].label, &self.states[i])
-            };
-            self.apply_slot(i, true, icon_size, &tip);
+            self.added_in_tray[i] = false;
+            self.cache[i].valid = false;
         }
+        self.sync_visibility(get_taskbar_icon_size());
+    }
+
+    pub fn invalidate_icons(&mut self) {
+        for c in &mut self.cache {
+            c.valid = false;
+        }
+    }
+
+    pub fn sync_icons(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.light_theme = is_taskbar_light_theme();
+        self.sync_visibility(get_taskbar_icon_size());
     }
 
     pub fn update(&mut self, states: [DeviceState; 3]) -> bool {
@@ -287,7 +293,7 @@ impl TrayManager {
         let mut any_rendered = false;
         for i in 0..3 {
             if !vis.visible[i] {
-                if self.added_in_tray[i] {
+                if self.added_in_tray[i] || !self.icons[i].is_null() {
                     self.delete_slot(i);
                     any_rendered = true;
                 }
@@ -416,6 +422,7 @@ impl TrayManager {
             let s_hide = to_wide("Скрывать отключённые");
             let s_alert = to_wide("Уведомлять при <15%");
             let s_auto = to_wide("Запускать с Windows");
+            let s_open_dir = to_wide("Открыть папку настроек");
             let s_exit = to_wide("Выход");
 
             AppendMenuW(menu, MF_STRING, IDM_REFRESH, s_refresh.as_ptr());
@@ -425,6 +432,7 @@ impl TrayManager {
             AppendMenuW(menu, alert_flags, IDM_LOW_BATTERY_ALERT, s_alert.as_ptr());
             let auto_flags = MF_STRING | if is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
             AppendMenuW(menu, auto_flags, IDM_AUTOSTART, s_auto.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS_DIR, s_open_dir.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, IDM_EXIT, s_exit.as_ptr());
 
@@ -489,6 +497,9 @@ impl TrayManager {
     }
 
     fn apply_slot(&mut self, idx: usize, add: bool, icon_size: i32, tip: &str) {
+        if self.hwnd.is_null() {
+            return;
+        }
         let spec = &SLOT_SPECS[idx];
         let next_icon = create_battery_tray_icon(spec.glyph, &self.states[idx], self.light_theme);
         if next_icon.is_null() {
@@ -505,19 +516,15 @@ impl TrayManager {
         nid.szTip[wide_tip.len()] = 0;
 
         unsafe {
-            let cmd = if add { NIM_ADD } else { NIM_MODIFY };
-            let mut ok = Shell_NotifyIconW(cmd, &mut nid) != 0;
-            if !ok && !add {
-                ok = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+            let primary = if add { NIM_ADD } else { NIM_MODIFY };
+            let fallback = if add { NIM_MODIFY } else { NIM_ADD };
+            let mut ok = Shell_NotifyIconW(primary, &mut nid) != 0;
+            if !ok {
+                ok = Shell_NotifyIconW(fallback, &mut nid) != 0;
             }
             if !ok {
                 DestroyIcon(next_icon);
-                self.added_in_tray[idx] = false;
-                if !self.icons[idx].is_null() {
-                    DestroyIcon(self.icons[idx]);
-                    self.icons[idx] = null_mut();
-                }
-                self.cache[idx] = SlotCache::default();
+                self.cache[idx].valid = false;
                 return;
             }
             self.added_in_tray[idx] = true;
@@ -662,6 +669,34 @@ pub fn toggle_autostart() {
             RegSetValueExW(key, val.as_ptr(), 0, REG_SZ, quoted.as_ptr() as *const u8, cb);
         }
         RegCloseKey(key);
+    }
+}
+
+pub fn open_settings_dir(hwnd: HWND) {
+    let Some(dir) = DeviceHistory::storage_dir() else {
+        return;
+    };
+    if dir.exists() && is_reparse_point(&dir) {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_err() || is_reparse_point(&dir) {
+        return;
+    }
+    let verb = to_wide("explore");
+    let dir_w: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            dir_w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 

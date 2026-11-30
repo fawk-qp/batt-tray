@@ -80,6 +80,16 @@ DBusHandlerResult SystemSignalFilter(DBusConnection*, DBusMessage* msg, void* da
         if (iface && (std::strcmp(iface, "org.freedesktop.UPower") == 0 ||
                       std::strcmp(iface, "org.freedesktop.DBus.Properties") == 0)) {
             static_cast<ControlState*>(data)->ScheduleScan(kDebounceMs);
+        } else if (iface && dbus_message_is_signal(msg, "org.freedesktop.login1.Manager", "PrepareForSleep")) {
+            DBusMessageIter it;
+            if (dbus_message_iter_init(msg, &it) &&
+                dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_BOOLEAN) {
+                dbus_bool_t goingToSleep = FALSE;
+                dbus_message_iter_get_basic(&it, &goingToSleep);
+                if (!goingToSleep) {
+                    static_cast<ControlState*>(data)->ScheduleScan(kDebounceMs);
+                }
+            }
         }
     }
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
@@ -126,6 +136,7 @@ int main(int argc, char** argv) {
             dbus_connection_set_exit_on_disconnect(sysBus, FALSE);
             dbus_bus_add_match(sysBus, "type='signal',sender='org.freedesktop.UPower'", nullptr);
             dbus_bus_add_match(sysBus, "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'", nullptr);
+            dbus_bus_add_match(sysBus, "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'", nullptr);
             dbus_connection_add_filter(sysBus, SystemSignalFilter, &ctrl, nullptr);
         }
     }

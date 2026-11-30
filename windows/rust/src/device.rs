@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     Mouse = 0,
     Keyboard = 1,
@@ -131,7 +131,7 @@ pub fn classify_device(name: &str, pnp_class: &str, cod: u32) -> DeviceKind {
     for kw in [
         "keyboard", "kbd", "keychron", "nuphy", "akko", "wooting", "anne pro", "rk61", "rk84",
         "mx keys", "k380", "k780", "g915", "g715", "apex pro", "blackwidow", "huntsman",
-        "magic keyboard", "клавиатур",
+        "magic keyboard", "aula f", "клавиатур",
     ] {
         if low.contains(kw) {
             return DeviceKind::Keyboard;
@@ -141,7 +141,8 @@ pub fn classify_device(name: &str, pnp_class: &str, cod: u32) -> DeviceKind {
     for kw in [
         "mouse", "mx master", "mx anywhere", "g pro", "superlight", "g305", "g304", "g502",
         "viper", "deathadder", "basilisk", "orochi", "aerox", "lamzu", "pulsar",
-        "attack shark", "vgn", "m720", "m650", "pebble", "trackball", "мышь",
+        "attack shark", "vgn", "vxe r1", "vxe mad", "atk f1", "atk x1", "atk a9",
+        "zaopin", "scyrox", "dareu a950", "m720", "m650", "pebble", "trackball", "мышь",
     ] {
         if low.contains(kw) {
             return DeviceKind::Mouse;

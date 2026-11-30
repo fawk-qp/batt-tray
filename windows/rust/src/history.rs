@@ -38,7 +38,7 @@ fn now_unix_sec() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_reparse_point(path: &Path) -> bool {
+pub fn is_reparse_point(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         .unwrap_or(false)
@@ -58,7 +58,7 @@ fn matches_active(item: &HistoryItem, active_items: &[DeviceEntry]) -> bool {
 }
 
 impl DeviceHistory {
-    fn storage_dir() -> Option<PathBuf> {
+    pub fn storage_dir() -> Option<PathBuf> {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             if !local.is_empty() {
                 return Some(PathBuf::from(local).join("BattTray"));

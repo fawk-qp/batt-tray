@@ -1,7 +1,9 @@
 #include "alert_tracker.hpp"
 #include "device.hpp"
 #include "tray.hpp"
+#include "vendor_hid.hpp"
 
+#include <array>
 #include <cassert>
 #include <string>
 
@@ -74,9 +76,83 @@ static void TestComputeSlotVisibility() {
     assert(v4.anchorSlot == 1);
 }
 
+static void TestCompx20Parser() {
+    const auto req = BuildCompx20BatteryRequest();
+    uint32_t reqSum = 0;
+    for (size_t i = 0; i < 19; ++i) reqSum += req[i];
+    assert((reqSum & 0xFFu) == 0x5Eu);
+    assert(req[19] == 0x5Eu);
+
+    std::array<uint8_t, 20> rx{};
+    rx[0] = 0x13;
+    rx[1] = 0x4A;
+    rx[2] = 0x01;
+    rx[4] = 0x02;
+    rx[5] = 0x60;
+    rx[6] = 0x01;
+    rx[19] = 0xC1;
+
+    int pct = -1;
+    bool charging = true;
+    assert(ParseCompx20BatteryResponse(rx.data(), rx.size(), pct, charging));
+    assert(pct == 96);
+    assert(!charging);
+
+    auto badCrc = rx;
+    badCrc[19] ^= 0x01u;
+    assert(!ParseCompx20BatteryResponse(badCrc.data(), badCrc.size(), pct, charging));
+
+    auto badPct = rx;
+    badPct[5] = 101;
+    uint32_t s = 0;
+    for (size_t i = 0; i < 19; ++i) s += badPct[i];
+    badPct[19] = static_cast<uint8_t>(s & 0xFFu);
+    assert(!ParseCompx20BatteryResponse(badPct.data(), badPct.size(), pct, charging));
+
+    assert(!ParseCompx20BatteryResponse(rx.data(), 19, pct, charging));
+}
+
+static void TestCustomDevicesTsvParser() {
+    const std::string tsv =
+        "\xEF\xBB\xBF# header comment\r\n"
+        "\r\n"
+        "  # indented comment\n"
+        "3554\tFA09\tcompx20\tkeyboard\t-\tAula F75\r\n"
+        "0x1532\t0x00C0\trazer91\tmouse\t0x1F\tRazer Viper V3 Pro\n"
+        "046D\tC548\thidpp\t-\treceiver\tLogitech Bolt\n"
+        "3554\tFA09\tbadproto\tkeyboard\t-\tBad Proto\n"
+        "3554\tFA09\tcompx20\tspeaker\t-\tBad Slot\n"
+        "3554\tFA09\tcompx20\tkeyboard\t-\tExtra\tField\n"
+        "3554\tFA09\tcompx20\tkeyboard\t134A\tBad Param\n"
+        "3554\tFA09\tcompx20\tkeyboard\n";
+
+    const auto specs = ParseCustomDevicesTsv(tsv);
+    assert(specs.size() == 3);
+
+    assert(specs[0].vid == 0x3554);
+    assert(specs[0].pid == 0xFA09);
+    assert(specs[0].protocol == CustomProtocol::Compx20);
+    assert(specs[0].slot == DeviceKind::Keyboard);
+    assert(specs[0].name == L"Aula F75");
+
+    assert(specs[1].vid == 0x1532);
+    assert(specs[1].pid == 0x00C0);
+    assert(specs[1].protocol == CustomProtocol::Razer91);
+    assert(specs[1].slot == DeviceKind::Mouse);
+    assert(specs[1].hasRazerTxId && specs[1].razerTxId == 0x1Fu);
+
+    assert(specs[2].vid == 0x046D);
+    assert(specs[2].pid == 0xC548);
+    assert(specs[2].protocol == CustomProtocol::Hidpp);
+    assert(specs[2].slot == DeviceKind::Unknown);
+    assert(specs[2].hidppReceiver == 1);
+}
+
 int main() {
     TestAlertTracker();
     TestSanitizeDeviceText();
     TestComputeSlotVisibility();
+    TestCompx20Parser();
+    TestCustomDevicesTsvParser();
     return 0;
 }

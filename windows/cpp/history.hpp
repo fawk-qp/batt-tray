@@ -24,10 +24,10 @@ public:
     bool ClearInactiveForKind(DeviceKind kind, const std::vector<DeviceEntry>& activeItems);
 
     static std::wstring FormatRelativeTime(int64_t lastSeenUnix);
+    static std::wstring GetStorageDir();
 
 private:
     void Save() const;
-    static std::wstring GetStorageDir();
     static std::wstring GetStoragePath();
 
     std::vector<HistoryItem> items_;

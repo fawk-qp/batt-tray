@@ -114,21 +114,27 @@ bool TrayManager::Init(HWND hwnd) {
 void TrayManager::ReaddIcons() {
     if (!hwnd_) return;
     lightTheme_ = IsTaskbarLightTheme();
-    const int iconSize = GetTaskbarIconSize();
-    bool online[3] = {states_[0].online, states_[1].online, states_[2].online};
-    const SlotVisibility vis = ComputeSlotVisibility(online, hideOffline_, anchorSlot_);
-    anchorSlot_ = vis.anchorSlot;
-    const auto& specs = GetSlotSpecs();
-    bool anyRendered = false;
     for (size_t i = 0; i < 3; ++i) {
-        if (!vis.visible[i]) continue;
-        const std::wstring tip = (vis.anchorMode && static_cast<int>(i) == vis.anchorSlot)
-            ? std::wstring(kAnchorTooltip)
-            : FormatTooltip(specs[i], states_[i]);
-        ApplySlot(i, true, iconSize, tip);
-        anyRendered = true;
+        addedInTray_[i] = false;
+        cache_[i].valid = false;
     }
-    if (anyRendered) ShutdownIconRenderer();
+    if (SyncVisibility(GetTaskbarIconSize())) {
+        ShutdownIconRenderer();
+    }
+}
+
+void TrayManager::InvalidateIcons() {
+    for (size_t i = 0; i < 3; ++i) {
+        cache_[i].valid = false;
+    }
+}
+
+void TrayManager::SyncIcons() {
+    if (!hwnd_) return;
+    lightTheme_ = IsTaskbarLightTheme();
+    if (SyncVisibility(GetTaskbarIconSize())) {
+        ShutdownIconRenderer();
+    }
 }
 
 bool TrayManager::Update(const std::array<DeviceState, 3>& states) {
@@ -207,7 +213,7 @@ bool TrayManager::SyncVisibility(int iconSize) {
     bool anyRendered = false;
     for (size_t i = 0; i < 3; ++i) {
         if (!vis.visible[i]) {
-            if (addedInTray_[i]) {
+            if (addedInTray_[i] || icons_[i]) {
                 DeleteSlot(i);
                 anyRendered = true;
             }
@@ -249,6 +255,7 @@ void TrayManager::DeleteSlot(size_t idx) {
 }
 
 void TrayManager::ApplySlot(size_t idx, bool add, int iconSize, const std::wstring& tip) {
+    if (!hwnd_) return;
     const auto& spec = GetSlotSpecs()[idx];
     HICON nextIcon = CreateBatteryTrayIcon(spec.glyph, states_[idx], lightTheme_);
     if (!nextIcon) return;
@@ -262,18 +269,15 @@ void TrayManager::ApplySlot(size_t idx, bool add, int iconSize, const std::wstri
     nid.hIcon = nextIcon;
     wcsncpy_s(nid.szTip, _countof(nid.szTip), tip.c_str(), _TRUNCATE);
 
-    BOOL ok = Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &nid);
-    if (!ok && !add) {
-        ok = Shell_NotifyIconW(NIM_ADD, &nid);
+    const DWORD primary = add ? NIM_ADD : NIM_MODIFY;
+    const DWORD fallback = add ? NIM_MODIFY : NIM_ADD;
+    BOOL ok = Shell_NotifyIconW(primary, &nid);
+    if (!ok) {
+        ok = Shell_NotifyIconW(fallback, &nid);
     }
     if (!ok) {
         DestroyIcon(nextIcon);
-        addedInTray_[idx] = false;
-        if (icons_[idx]) {
-            DestroyIcon(icons_[idx]);
-            icons_[idx] = nullptr;
-        }
-        cache_[idx] = SlotCache{};
+        cache_[idx].valid = false;
         return;
     }
     addedInTray_[idx] = true;
@@ -370,6 +374,7 @@ UINT TrayManager::ShowContextMenu(HWND hwnd, UINT uid) {
                 IDM_LOW_BATTERY_ALERT, L"Уведомлять при <15%");
     AppendMenuW(menu, MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : MF_UNCHECKED),
                 IDM_AUTOSTART, L"Запускать с Windows");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS_DIR, L"Открыть папку настроек");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Выход");
 
@@ -450,4 +455,26 @@ bool TrayManager::ToggleAutostart() {
     }
     RegCloseKey(key);
     return ok;
+}
+
+bool TrayManager::OpenSettingsDir(HWND hwnd) {
+    const std::wstring dir = DeviceHistory::GetStorageDir();
+    if (dir.empty()) return false;
+
+    const DWORD preAttrs = GetFileAttributesW(dir.c_str());
+    if (preAttrs != INVALID_FILE_ATTRIBUTES && (preAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const DWORD postAttrs = GetFileAttributesW(dir.c_str());
+    if (postAttrs == INVALID_FILE_ATTRIBUTES ||
+        (postAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (postAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
+    const INT_PTR rc = reinterpret_cast<INT_PTR>(
+        ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    return rc > 32;
 }

@@ -1,4 +1,5 @@
 #include "vendor_hid.hpp"
+#include "history.hpp"
 
 #include <setupapi.h>
 
@@ -8,6 +9,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -19,6 +21,9 @@ namespace {
 constexpr USHORT kVidLogitech = 0x046D;
 constexpr USHORT kVidRazer = 0x1532;
 constexpr uint8_t kHidppSwId = 0x0B;
+constexpr DWORD kCompxTimeoutMs = 400;
+constexpr size_t kMaxCacheEntries = 64;
+constexpr LONGLONG kMaxCustomDevicesBytes = 65536;
 
 struct HandleGuard {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -107,10 +112,15 @@ constexpr CompxPidSpec kCompxPids[] = {
     {0x373B, 0x1040, L"VXE MAD R"},
     {0x373B, 0x1031, L"ATK F1 Ultimate"},
     {0x373B, 0x11D9, L"ATK A9 Ultimate"},
+    {0x373B, 0x101B, L"ATK X1 Ultimate"},
     {0x3554, 0xF524, L"Zaopin Z2 Mini"},
     {0x3554, 0xF5F7, L"Scyrox V8"},
     {0x260D, 0x1175, L"Dareu A950"},
     {0x260D, 0x1154, L"Dareu A950"},
+};
+
+constexpr CompxPidSpec kCompx20Pids[] = {
+    {0x3554, 0xFA09, L"Aula F75"},
 };
 
 const CompxPidSpec* LookupCompxPid(USHORT vid, USHORT pid) {
@@ -118,6 +128,66 @@ const CompxPidSpec* LookupCompxPid(USHORT vid, USHORT pid) {
         if (spec.vid == vid && spec.pid == pid) return &spec;
     }
     return nullptr;
+}
+
+const CompxPidSpec* LookupCompx20Pid(USHORT vid, USHORT pid) {
+    for (const auto& spec : kCompx20Pids) {
+        if (spec.vid == vid && spec.pid == pid) return &spec;
+    }
+    return nullptr;
+}
+
+bool IsCompx17Vid(USHORT vid) {
+    return vid == 0x3554 || vid == 0x373B;
+}
+
+bool IsCompx20Vid(USHORT vid) {
+    return vid == 0x3554 || vid == 0x373B || vid == 0x258A || vid == 0x41E4;
+}
+
+bool IsKnownVendorVid(USHORT vid) {
+    return vid == kVidLogitech || vid == kVidRazer ||
+           vid == 0x3554 || vid == 0x373B || vid == 0x258A || vid == 0x41E4 || vid == 0x260D;
+}
+
+std::vector<CustomDeviceSpec> LoadCustomDevices() {
+    const std::wstring dir = DeviceHistory::GetStorageDir();
+    if (dir.empty()) return {};
+    const DWORD dirAttrs = GetFileAttributesW(dir.c_str());
+    if (dirAttrs != INVALID_FILE_ATTRIBUTES && (dirAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return {};
+    }
+
+    const std::wstring path = dir + L"\\devices.tsv";
+    HandleGuard h(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (h.h == INVALID_HANDLE_VALUE) return {};
+
+    if (GetFileType(h.h) != FILE_TYPE_DISK) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h.h, &info)) return {};
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return {};
+    }
+
+    LARGE_INTEGER fsize{};
+    if (!GetFileSizeEx(h.h, &fsize) || fsize.QuadPart <= 0 || fsize.QuadPart > kMaxCustomDevicesBytes) {
+        return {};
+    }
+
+    std::string raw(static_cast<size_t>(fsize.QuadPart), '\0');
+    size_t total = 0;
+    while (total < raw.size()) {
+        DWORD readBytes = 0;
+        if (!ReadFile(h.h, raw.data() + total, static_cast<DWORD>(raw.size() - total), &readBytes, nullptr) ||
+            readBytes == 0) {
+            break;
+        }
+        total += readBytes;
+    }
+    raw.resize(total);
+    return ParseCustomDevicesTsv(raw);
 }
 
 bool IsLogitechReceiverPid(USHORT pid) {
@@ -131,30 +201,37 @@ std::wstring ReadHidProductString(HANDLE h) {
     return SanitizeDeviceText(buf, 64);
 }
 
+enum class TransactStatus {
+    Matched,
+    TimedOut,
+    Error,
+};
+
 template <typename MatchFn>
-bool HidTransactOverlapped(HANDLE h, const uint8_t* tx, size_t txLen,
-                           uint8_t* rx, size_t rxLen, size_t minMatchLen,
-                           MatchFn&& match, DWORD totalTimeoutMs = 150) {
+TransactStatus HidTransactOverlapped(HANDLE h, const uint8_t* tx, size_t txLen,
+                                     uint8_t* rx, size_t rxLen, size_t minMatchLen,
+                                     MatchFn&& match, DWORD totalTimeoutMs = 150) {
     OVERLAPPED ovW{};
     ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ovW.hEvent) return false;
+    if (!ovW.hEvent) return TransactStatus::Error;
 
     DWORD written = 0;
     BOOL okW = WriteFile(h, tx, static_cast<DWORD>(txLen), &written, &ovW);
     if (!okW) {
         if (GetLastError() != ERROR_IO_PENDING) {
             CloseHandle(ovW.hEvent);
-            return false;
+            return TransactStatus::Error;
         }
-        if (WaitForSingleObject(ovW.hEvent, totalTimeoutMs) != WAIT_OBJECT_0) {
+        const DWORD wrc = WaitForSingleObject(ovW.hEvent, totalTimeoutMs);
+        if (wrc != WAIT_OBJECT_0) {
             CancelIoEx(h, &ovW);
             GetOverlappedResult(h, &ovW, &written, TRUE);
             CloseHandle(ovW.hEvent);
-            return false;
+            return (wrc == WAIT_TIMEOUT) ? TransactStatus::TimedOut : TransactStatus::Error;
         }
         if (!GetOverlappedResult(h, &ovW, &written, FALSE)) {
             CloseHandle(ovW.hEvent);
-            return false;
+            return TransactStatus::Error;
         }
     }
     CloseHandle(ovW.hEvent);
@@ -162,31 +239,39 @@ bool HidTransactOverlapped(HANDLE h, const uint8_t* tx, size_t txLen,
     const ULONGLONG deadline = GetTickCount64() + totalTimeoutMs;
     OVERLAPPED ovR{};
     ovR.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ovR.hEvent) return false;
+    if (!ovR.hEvent) return TransactStatus::Error;
 
-    bool matched = false;
+    TransactStatus status = TransactStatus::TimedOut;
     while (GetTickCount64() < deadline) {
         ResetEvent(ovR.hEvent);
         DWORD readBytes = 0;
         BOOL okR = ReadFile(h, rx, static_cast<DWORD>(rxLen), &readBytes, &ovR);
         if (!okR) {
-            if (GetLastError() != ERROR_IO_PENDING) break;
-            const ULONGLONG now = GetTickCount64();
-            const DWORD rem = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
-            if (WaitForSingleObject(ovR.hEvent, rem) != WAIT_OBJECT_0) {
-                CancelIoEx(h, &ovR);
-                GetOverlappedResult(h, &ovR, &readBytes, TRUE);
+            if (GetLastError() != ERROR_IO_PENDING) {
+                status = TransactStatus::Error;
                 break;
             }
-            if (!GetOverlappedResult(h, &ovR, &readBytes, FALSE)) break;
+            const ULONGLONG now = GetTickCount64();
+            const DWORD rem = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+            const DWORD rrc = WaitForSingleObject(ovR.hEvent, rem);
+            if (rrc != WAIT_OBJECT_0) {
+                CancelIoEx(h, &ovR);
+                GetOverlappedResult(h, &ovR, &readBytes, TRUE);
+                status = (rrc == WAIT_TIMEOUT) ? TransactStatus::TimedOut : TransactStatus::Error;
+                break;
+            }
+            if (!GetOverlappedResult(h, &ovR, &readBytes, FALSE)) {
+                status = TransactStatus::Error;
+                break;
+            }
         }
-        if (readBytes >= minMatchLen && match(rx, readBytes)) {
-            matched = true;
+        if (readBytes >= minMatchLen && readBytes <= rxLen && match(rx, readBytes)) {
+            status = TransactStatus::Matched;
             break;
         }
     }
     CloseHandle(ovR.hEvent);
-    return matched;
+    return status;
 }
 
 bool HidppCall(HANDLE h, size_t outCap, size_t inCap, uint8_t devIdx, uint8_t featIdx,
@@ -204,7 +289,7 @@ bool HidppCall(HANDLE h, size_t outCap, size_t inCap, uint8_t devIdx, uint8_t fe
     }
 
     resp.assign(std::max<size_t>(inCap, 20), 0);
-    const bool ok = HidTransactOverlapped(
+    const TransactStatus status = HidTransactOverlapped(
         h, tx.data(), tx.size(), resp.data(), resp.size(), 7,
         [devIdx, featIdx](const uint8_t* r, size_t n) {
             if (r[0] == 0x10 && n >= 7 && r[1] == devIdx && (r[2] == 0x8F || r[2] == 0xFF)) {
@@ -216,7 +301,7 @@ bool HidppCall(HANDLE h, size_t outCap, size_t inCap, uint8_t devIdx, uint8_t fe
             }
             return false;
         });
-    if (!ok) return false;
+    if (status != TransactStatus::Matched) return false;
     if (resp[2] == 0xFF || resp[2] == 0x8F) {
         isProtocolError = true;
         return false;
@@ -371,22 +456,74 @@ struct HidppCacheEntry {
     DeviceKind kind = DeviceKind::Unknown;
 };
 
+struct NegCacheEntry {
+    uint32_t failCount = 0;
+    ULONGLONG backoffUntilMs = 0;
+};
+
 std::mutex g_hidppCacheMtx;
 std::unordered_map<std::wstring, HidppCacheEntry> g_hidppCache;
+
+std::mutex g_razerTxCacheMtx;
+std::unordered_map<std::wstring, uint8_t> g_razerTxCache;
+
+std::mutex g_negCacheMtx;
+std::unordered_map<std::wstring, NegCacheEntry> g_negCache;
+
+ULONGLONG NegBackoffMs(uint32_t failCount) {
+    if (failCount == 0) return 0;
+    if (failCount == 1) return 240000ULL;
+    if (failCount == 2) return 600000ULL;
+    return 1800000ULL;
+}
+
+bool NegShouldSkip(const std::wstring& pathKey, ULONGLONG nowMs) {
+    const std::wstring low = ToLower(pathKey);
+    std::lock_guard<std::mutex> lk(g_negCacheMtx);
+    auto it = g_negCache.find(low);
+    return it != g_negCache.end() && nowMs < it->second.backoffUntilMs;
+}
+
+void NegRecordFailure(const std::wstring& pathKey, ULONGLONG nowMs) {
+    const std::wstring low = ToLower(pathKey);
+    std::lock_guard<std::mutex> lk(g_negCacheMtx);
+    auto it = g_negCache.find(low);
+    if (it != g_negCache.end()) {
+        if (it->second.failCount < UINT32_MAX) ++it->second.failCount;
+        it->second.backoffUntilMs = nowMs + NegBackoffMs(it->second.failCount);
+        return;
+    }
+    if (g_negCache.size() >= kMaxCacheEntries) {
+        auto oldest = g_negCache.begin();
+        for (auto cur = g_negCache.begin(); cur != g_negCache.end(); ++cur) {
+            if (cur->second.backoffUntilMs < oldest->second.backoffUntilMs) oldest = cur;
+        }
+        if (oldest != g_negCache.end()) g_negCache.erase(oldest);
+    }
+    g_negCache[low] = {1u, nowMs + NegBackoffMs(1u)};
+}
+
+void NegRecordSuccess(const std::wstring& pathKey) {
+    const std::wstring low = ToLower(pathKey);
+    std::lock_guard<std::mutex> lk(g_negCacheMtx);
+    g_negCache.erase(low);
+}
 
 std::wstring MakeHidppCacheKey(const std::wstring& path, uint8_t devIdx) {
     return ToLower(path) + L"#" + std::to_wstring(devIdx);
 }
 
-void ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& path,
-                        USHORT pid, size_t outCap, size_t inCap) {
+bool ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& path,
+                        USHORT pid, size_t outCap, size_t inCap,
+                        DeviceKind slotOverride, int hidppReceiverOverride,
+                        const std::wstring& nameOverride) {
     HandleGuard h(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    if (h.h == INVALID_HANDLE_VALUE) return;
+    if (h.h == INVALID_HANDLE_VALUE) return false;
 
     const std::wstring productFallback = ReadHidProductString(h.h);
-    const bool isReceiver = IsLogitechReceiverPid(pid);
+    const bool isReceiver = (hidppReceiverOverride >= 0) ? (hidppReceiverOverride != 0) : IsLogitechReceiverPid(pid);
 
     std::vector<uint8_t> targets;
     targets.push_back(0xFF);
@@ -394,6 +531,7 @@ void ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& pat
         for (uint8_t idx = 1; idx <= 6; ++idx) targets.push_back(idx);
     }
 
+    bool sawReply = false;
     for (uint8_t devIdx : targets) {
         const std::wstring cacheKey = MakeHidppCacheKey(path, devIdx);
         HidppCacheEntry cached{};
@@ -414,25 +552,32 @@ void ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& pat
         if (hasCached && cached.pinged) {
             if (QueryHidppBattery(h.h, outCap, inCap, devIdx, cached.batFeatId, cached.batFeatIdx,
                                   pct, charging, protoErr)) {
+                sawReply = true;
                 DeviceEntry entry{};
-                entry.name = cached.name.empty() ? productFallback : cached.name;
+                if (!isReceiver && !nameOverride.empty()) entry.name = nameOverride;
+                else if (!cached.name.empty()) entry.name = cached.name;
+                else if (!nameOverride.empty()) entry.name = nameOverride;
+                else entry.name = productFallback;
                 entry.percent = pct;
                 entry.charging = charging;
                 entry.connected = true;
-                DeviceKind k = cached.kind;
+                DeviceKind k = (slotOverride != DeviceKind::Unknown) ? slotOverride : cached.kind;
                 if (k == DeviceKind::Unknown) k = ClassifyDevice(entry.name);
                 if (k == DeviceKind::Unknown) k = DeviceKind::Mouse;
                 StoreCandidate(out, k, entry);
                 continue;
             }
+            if (protoErr) sawReply = true;
             std::lock_guard<std::mutex> lk(g_hidppCacheMtx);
             g_hidppCache.erase(cacheKey);
             continue;
         }
 
         if (!HidppPing(h.h, outCap, inCap, devIdx, protoErr)) {
+            if (protoErr) sawReply = true;
             continue;
         }
+        sawReply = true;
 
         static constexpr uint16_t kBatFeats[] = {0x1004, 0x1000, 0x1001};
         uint16_t foundFeatId = 0;
@@ -456,14 +601,17 @@ void ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& pat
         std::wstring devName;
         DeviceKind devKind = DeviceKind::Unknown;
         QueryHidppDeviceInfo(h.h, outCap, inCap, devIdx, devName, devKind);
+        if (!isReceiver && !nameOverride.empty()) devName = nameOverride;
+        if (devName.empty() && !nameOverride.empty()) devName = nameOverride;
         if (devName.empty() && !isReceiver) devName = productFallback;
         if (devName.empty()) devName = L"Logitech Device";
+        if (slotOverride != DeviceKind::Unknown) devKind = slotOverride;
         if (devKind == DeviceKind::Unknown) devKind = ClassifyDevice(devName);
         if (devKind == DeviceKind::Unknown) devKind = DeviceKind::Mouse;
 
         {
             std::lock_guard<std::mutex> lk(g_hidppCacheMtx);
-            if (g_hidppCache.size() >= 64) g_hidppCache.clear();
+            if (g_hidppCache.size() >= kMaxCacheEntries) g_hidppCache.clear();
             g_hidppCache[cacheKey] = {true, foundFeatId, foundFeatIdx, devName, devKind};
         }
 
@@ -476,6 +624,7 @@ void ProbeLogitechHidpp(std::array<DeviceState, 3>& out, const std::wstring& pat
 
         if (!isReceiver && devIdx == 0xFF) break;
     }
+    return sawReply;
 }
 
 uint8_t RazerCalcCrc(const uint8_t* buf) {
@@ -504,69 +653,139 @@ bool RazerFeatureQuery(HANDLE h, uint8_t txId, uint8_t cmdId, uint8_t* resp) {
     return resp[1] == 0x02 && resp[2] == txId && resp[7] == 0x07 && resp[8] == cmdId && resp[89] == RazerCalcCrc(resp);
 }
 
-void ProbeRazerDevice(std::array<DeviceState, 3>& out, HANDLE h, const RazerPidSpec& spec) {
-    uint8_t resp[91]{};
-    if (!RazerFeatureQuery(h, spec.txId, 0x80, resp)) return;
+bool ProbeRazerDevice(std::array<DeviceState, 3>& out, HANDLE h, const std::wstring& pathKey,
+                      const RazerPidSpec* spec, DeviceKind slotOverride,
+                      bool hasTxOverride, uint8_t txOverride, const std::wstring& nameOverride) {
+    const std::wstring pathLow = ToLower(pathKey);
+    bool hasCachedTx = false;
+    uint8_t cachedTx = 0;
+    if (!hasTxOverride && !spec) {
+        std::lock_guard<std::mutex> lk(g_razerTxCacheMtx);
+        auto it = g_razerTxCache.find(pathLow);
+        if (it != g_razerTxCache.end()) {
+            cachedTx = it->second;
+            hasCachedTx = true;
+        }
+    }
 
-    const int pct = (static_cast<int>(resp[10]) * 100 + 127) / 255;
-    if (pct < 0 || pct > 100) return;
+    std::vector<uint8_t> candidates;
+    if (hasTxOverride) {
+        candidates.push_back(txOverride);
+    } else if (spec) {
+        candidates.push_back(spec->txId);
+    } else {
+        if (hasCachedTx) candidates.push_back(cachedTx);
+        for (uint8_t tx : {uint8_t(0x1F), uint8_t(0x3F)}) {
+            if (std::find(candidates.begin(), candidates.end(), tx) == candidates.end()) {
+                candidates.push_back(tx);
+            }
+        }
+    }
+
+    uint8_t resp[91]{};
+    uint8_t activeTx = 0;
+    int pct = -1;
+    for (uint8_t txId : candidates) {
+        if (RazerFeatureQuery(h, txId, 0x80, resp)) {
+            const int candidatePct = (static_cast<int>(resp[10]) * 100 + 127) / 255;
+            if (candidatePct >= 0 && candidatePct <= 100) {
+                activeTx = txId;
+                pct = candidatePct;
+                break;
+            }
+        }
+        if (hasCachedTx && txId == cachedTx) {
+            std::lock_guard<std::mutex> lk(g_razerTxCacheMtx);
+            g_razerTxCache.erase(pathLow);
+        }
+    }
+    if (pct < 0) return false;
+
+    if (!hasTxOverride && !spec) {
+        std::lock_guard<std::mutex> lk(g_razerTxCacheMtx);
+        if (g_razerTxCache.size() >= kMaxCacheEntries) g_razerTxCache.clear();
+        g_razerTxCache[pathLow] = activeTx;
+    }
 
     bool charging = false;
     uint8_t chResp[91]{};
-    if (RazerFeatureQuery(h, spec.txId, 0x84, chResp)) {
+    if (RazerFeatureQuery(h, activeTx, 0x84, chResp)) {
         charging = (chResp[10] != 0);
     }
 
-    std::wstring name = ReadHidProductString(h);
-    if (name.empty()) name = spec.name;
+    std::wstring name = !nameOverride.empty() ? nameOverride : ReadHidProductString(h);
+    if (name.empty()) name = spec ? spec->name : L"Razer Wireless Device";
+
+    DeviceKind kind = slotOverride;
+    if (kind == DeviceKind::Unknown && spec) kind = spec->kind;
+    if (kind == DeviceKind::Unknown) kind = ClassifyDevice(name);
+    if (kind == DeviceKind::Unknown) kind = DeviceKind::Mouse;
 
     DeviceEntry entry{};
     entry.name = name;
     entry.percent = pct;
     entry.charging = charging;
     entry.connected = true;
-    StoreCandidate(out, spec.kind, entry);
+    StoreCandidate(out, kind, entry);
+    return true;
 }
 
-void ProbeCompxDevice(std::array<DeviceState, 3>& out, const std::wstring& path,
-                      const CompxPidSpec& spec, size_t outCap, size_t inCap) {
+using CompxParseFn = bool (*)(const uint8_t*, size_t, int&, bool&);
+
+bool ProbeCompxProtocol(std::array<DeviceState, 3>& out, const std::wstring& path,
+                        const uint8_t* txProto, size_t minLen, CompxParseFn parseFn,
+                        DeviceKind defaultKind, const wchar_t* fallbackName,
+                        DeviceKind slotOverride, const std::wstring& nameOverride,
+                        size_t outCap, size_t inCap) {
     HandleGuard h(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    if (h.h == INVALID_HANDLE_VALUE) return;
+    if (h.h == INVALID_HANDLE_VALUE) return false;
 
-    std::vector<uint8_t> tx(std::max<size_t>(outCap, 17), 0);
-    tx[0] = 0x08;
-    tx[1] = 0x04;
-    tx[16] = 0x49;
+    std::vector<uint8_t> tx(std::max<size_t>(outCap, minLen), 0);
+    std::memcpy(tx.data(), txProto, minLen);
+    std::vector<uint8_t> rx(std::max<size_t>(inCap, minLen), 0);
 
-    std::vector<uint8_t> rx(std::max<size_t>(inCap, 17), 0);
-    const bool ok = HidTransactOverlapped(
-        h.h, tx.data(), tx.size(), rx.data(), rx.size(), 17,
-        [](const uint8_t* r, size_t n) {
-            if (n < 17 || r[0] != 0x08 || r[1] != 0x04) return false;
-            uint32_t sum = 0;
-            for (size_t i = 0; i < 17; ++i) sum += r[i];
-            return (sum & 0xFFu) == 0x55u;
-        });
-    if (!ok || rx[6] > 100) return;
+    bool matched = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const TransactStatus status = HidTransactOverlapped(
+            h.h, tx.data(), tx.size(), rx.data(), rx.size(), minLen,
+            [parseFn](const uint8_t* r, size_t n) {
+                int tmpPct = -1;
+                bool tmpChg = false;
+                return parseFn(r, n, tmpPct, tmpChg);
+            },
+            kCompxTimeoutMs);
+        if (status == TransactStatus::Matched) {
+            matched = true;
+            break;
+        }
+        if (status != TransactStatus::TimedOut) break;
+    }
+    if (!matched) return false;
 
-    const int pct = rx[6];
-    const bool charging = (rx[7] != 0 && pct < 100);
-    std::wstring name = ReadHidProductString(h.h);
-    if (name.empty()) name = spec.name;
+    int pct = -1;
+    bool charging = false;
+    if (!parseFn(rx.data(), rx.size(), pct, charging)) return false;
+
+    std::wstring name = !nameOverride.empty() ? nameOverride : ReadHidProductString(h.h);
+    if (name.empty()) name = fallbackName;
+
+    DeviceKind kind = slotOverride;
+    if (kind == DeviceKind::Unknown) kind = ClassifyDevice(name);
+    if (kind == DeviceKind::Unknown) kind = defaultKind;
 
     DeviceEntry entry{};
     entry.name = name;
     entry.percent = pct;
     entry.charging = charging;
     entry.connected = true;
-    StoreCandidate(out, DeviceKind::Mouse, entry);
+    StoreCandidate(out, kind, entry);
+    return true;
 }
 
-} // namespace
-
-void ScanVendorHidDevices(std::array<DeviceState, 3>& out) {
+template <typename CallbackFn>
+void EnumerateHidInterfaces(CallbackFn&& cb) {
     GUID hidGuid{};
     HidD_GetHidGuid(&hidGuid);
     DevInfoGuard set(SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE));
@@ -599,27 +818,225 @@ void ScanVendorHidDevices(std::array<DeviceState, 3>& out) {
         HIDP_CAPS caps{};
         if (HidP_GetCaps(ppd.ppd, &caps) != HIDP_STATUS_SUCCESS) continue;
 
+        cb(probeH.h, std::wstring(detail->DevicePath), attrs, caps);
+    }
+}
+
+std::string Hex4(uint16_t v) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    char buf[4] = {
+        kHex[(v >> 12) & 0xFu],
+        kHex[(v >> 8) & 0xFu],
+        kHex[(v >> 4) & 0xFu],
+        kHex[v & 0xFu]
+    };
+    return std::string(buf, 4);
+}
+
+std::string WideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    const int need = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+void AttachAndWriteStdout(const std::string& text) {
+    HANDLE outH = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!outH || outH == INVALID_HANDLE_VALUE || GetFileType(outH) == FILE_TYPE_UNKNOWN) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        outH = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+    if (!outH || outH == INVALID_HANDLE_VALUE) return;
+
+    DWORD mode = 0;
+    if (GetConsoleMode(outH, &mode)) {
+        const int need = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        if (need > 0) {
+            std::wstring wide(static_cast<size_t>(need), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), need);
+            DWORD written = 0;
+            WriteConsoleW(outH, wide.data(), static_cast<DWORD>(wide.size()), &written, nullptr);
+        }
+    } else {
+        size_t offset = 0;
+        while (offset < text.size()) {
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(text.size() - offset);
+            if (!WriteFile(outH, text.data() + offset, chunk, &written, nullptr) || written == 0) break;
+            offset += written;
+        }
+    }
+}
+
+} // namespace
+
+void ResetVendorHidNegativeCache() {
+    {
+        std::lock_guard<std::mutex> lk(g_negCacheMtx);
+        g_negCache.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_razerTxCacheMtx);
+        g_razerTxCache.clear();
+    }
+}
+
+void ScanVendorHidDevices(std::array<DeviceState, 3>& out) {
+    const std::vector<CustomDeviceSpec> customDevices = LoadCustomDevices();
+    const ULONGLONG nowMs = GetTickCount64();
+
+    EnumerateHidInterfaces([&](HANDLE probeH, const std::wstring& path, const HIDD_ATTRIBUTES& attrs, const HIDP_CAPS& caps) {
+        for (const auto& custom : customDevices) {
+            if (custom.vid != attrs.VendorID || custom.pid != attrs.ProductID) continue;
+            bool ifaceOk = false;
+            switch (custom.protocol) {
+                case CustomProtocol::Hidpp:
+                    ifaceOk = (caps.UsagePage == 0xFF00 && (caps.Usage == 0x0001 || caps.Usage == 0x0002) &&
+                               caps.InputReportByteLength >= 20 && caps.OutputReportByteLength >= 20);
+                    break;
+                case CustomProtocol::Razer91:
+                    ifaceOk = (caps.FeatureReportByteLength == 91);
+                    break;
+                case CustomProtocol::Compx17:
+                    ifaceOk = (caps.UsagePage == 0xFF02 && caps.Usage == 0x0002 &&
+                               caps.InputReportByteLength >= 17 && caps.OutputReportByteLength >= 17);
+                    break;
+                case CustomProtocol::Compx20:
+                    ifaceOk = (caps.UsagePage == 0xFF02 && caps.Usage == 0x0002 &&
+                               caps.InputReportByteLength >= 20 && caps.OutputReportByteLength >= 20);
+                    break;
+            }
+            if (!ifaceOk || NegShouldSkip(path, nowMs)) return;
+
+            bool ok = false;
+            switch (custom.protocol) {
+                case CustomProtocol::Hidpp:
+                    ok = ProbeLogitechHidpp(out, path, attrs.ProductID,
+                                            caps.OutputReportByteLength, caps.InputReportByteLength,
+                                            custom.slot, custom.hidppReceiver, custom.name);
+                    break;
+                case CustomProtocol::Razer91:
+                    ok = ProbeRazerDevice(out, probeH, path, LookupRazerPid(attrs.ProductID),
+                                          custom.slot, custom.hasRazerTxId, custom.razerTxId, custom.name);
+                    break;
+                case CustomProtocol::Compx17: {
+                    const auto req = BuildCompxBatteryRequest();
+                    const CompxPidSpec* sp = LookupCompxPid(attrs.VendorID, attrs.ProductID);
+                    ok = ProbeCompxProtocol(out, path, req.data(), req.size(), ParseCompxBatteryResponse,
+                                            DeviceKind::Mouse, sp ? sp->name : L"Wireless Mouse",
+                                            custom.slot, custom.name,
+                                            caps.OutputReportByteLength, caps.InputReportByteLength);
+                    break;
+                }
+                case CustomProtocol::Compx20: {
+                    const auto req = BuildCompx20BatteryRequest();
+                    const CompxPidSpec* sp = LookupCompx20Pid(attrs.VendorID, attrs.ProductID);
+                    ok = ProbeCompxProtocol(out, path, req.data(), req.size(), ParseCompx20BatteryResponse,
+                                            DeviceKind::Keyboard, sp ? sp->name : L"Wireless Keyboard",
+                                            custom.slot, custom.name,
+                                            caps.OutputReportByteLength, caps.InputReportByteLength);
+                    break;
+                }
+            }
+            if (ok) NegRecordSuccess(path);
+            else NegRecordFailure(path, nowMs);
+            return;
+        }
+
         if (attrs.VendorID == kVidLogitech && caps.UsagePage == 0xFF00 &&
             (caps.Usage == 0x0001 || caps.Usage == 0x0002) &&
             caps.InputReportByteLength >= 20 && caps.OutputReportByteLength >= 20) {
-            ProbeLogitechHidpp(out, detail->DevicePath, attrs.ProductID,
-                               caps.OutputReportByteLength, caps.InputReportByteLength);
-            continue;
+            if (!NegShouldSkip(path, nowMs)) {
+                if (ProbeLogitechHidpp(out, path, attrs.ProductID,
+                                       caps.OutputReportByteLength, caps.InputReportByteLength,
+                                       DeviceKind::Unknown, -1, L"")) {
+                    NegRecordSuccess(path);
+                } else {
+                    NegRecordFailure(path, nowMs);
+                }
+            }
+            return;
         }
 
         if (attrs.VendorID == kVidRazer && caps.FeatureReportByteLength == 91) {
-            if (const RazerPidSpec* spec = LookupRazerPid(attrs.ProductID)) {
-                ProbeRazerDevice(out, probeH.h, *spec);
+            if (!NegShouldSkip(path, nowMs)) {
+                if (ProbeRazerDevice(out, probeH, path, LookupRazerPid(attrs.ProductID),
+                                     DeviceKind::Unknown, false, 0, L"")) {
+                    NegRecordSuccess(path);
+                } else {
+                    NegRecordFailure(path, nowMs);
+                }
             }
-            continue;
+            return;
         }
 
+        const CompxPidSpec* spec17 = LookupCompxPid(attrs.VendorID, attrs.ProductID);
         if (caps.UsagePage == 0xFF02 && caps.Usage == 0x0002 &&
-            caps.InputReportByteLength >= 17 && caps.OutputReportByteLength >= 17) {
-            if (const CompxPidSpec* spec = LookupCompxPid(attrs.VendorID, attrs.ProductID)) {
-                ProbeCompxDevice(out, detail->DevicePath, *spec,
-                                 caps.OutputReportByteLength, caps.InputReportByteLength);
+            ((IsCompx17Vid(attrs.VendorID) && caps.InputReportByteLength == 17 && caps.OutputReportByteLength == 17) ||
+             (spec17 && caps.InputReportByteLength >= 17 && caps.OutputReportByteLength >= 17))) {
+            if (!NegShouldSkip(path, nowMs)) {
+                const auto req = BuildCompxBatteryRequest();
+                if (ProbeCompxProtocol(out, path, req.data(), req.size(), ParseCompxBatteryResponse,
+                                       DeviceKind::Mouse, spec17 ? spec17->name : L"Wireless Mouse",
+                                       DeviceKind::Unknown, L"",
+                                       caps.OutputReportByteLength, caps.InputReportByteLength)) {
+                    NegRecordSuccess(path);
+                } else {
+                    NegRecordFailure(path, nowMs);
+                }
+            }
+            return;
+        }
+
+        const CompxPidSpec* spec20 = LookupCompx20Pid(attrs.VendorID, attrs.ProductID);
+        if (caps.UsagePage == 0xFF02 && caps.Usage == 0x0002 &&
+            ((IsCompx20Vid(attrs.VendorID) && caps.InputReportByteLength == 20 && caps.OutputReportByteLength == 20) ||
+             (spec20 && caps.InputReportByteLength >= 20 && caps.OutputReportByteLength >= 20))) {
+            if (!NegShouldSkip(path, nowMs)) {
+                const auto req = BuildCompx20BatteryRequest();
+                if (ProbeCompxProtocol(out, path, req.data(), req.size(), ParseCompx20BatteryResponse,
+                                       DeviceKind::Keyboard, spec20 ? spec20->name : L"Wireless Keyboard",
+                                       DeviceKind::Unknown, L"",
+                                       caps.OutputReportByteLength, caps.InputReportByteLength)) {
+                    NegRecordSuccess(path);
+                } else {
+                    NegRecordFailure(path, nowMs);
+                }
             }
         }
+    });
+}
+
+void DumpHidDevices() {
+    const std::vector<CustomDeviceSpec> customDevices = LoadCustomDevices();
+    std::string output;
+    EnumerateHidInterfaces([&](HANDLE probeH, const std::wstring&, const HIDD_ATTRIBUTES& attrs, const HIDP_CAPS& caps) {
+        bool isCustom = false;
+        for (const auto& c : customDevices) {
+            if (c.vid == attrs.VendorID) {
+                isCustom = true;
+                break;
+            }
+        }
+        if (caps.UsagePage < 0xFF00 && !IsKnownVendorVid(attrs.VendorID) && !isCustom) return;
+
+        std::wstring rawName = ReadHidProductString(probeH);
+        for (wchar_t& ch : rawName) {
+            if (ch == L'"' || ch == L'\\') ch = L'\'';
+        }
+        output += "VID=" + Hex4(attrs.VendorID);
+        output += " PID=" + Hex4(attrs.ProductID);
+        output += " Page=" + Hex4(caps.UsagePage);
+        output += " Usage=" + Hex4(caps.Usage);
+        output += " In=" + std::to_string(caps.InputReportByteLength);
+        output += " Out=" + std::to_string(caps.OutputReportByteLength);
+        output += " Feat=" + std::to_string(caps.FeatureReportByteLength);
+        output += " Name=\"" + WideToUtf8(rawName) + "\"\n";
+    });
+    if (output.empty()) {
+        output = "# no matching HID interfaces\n";
     }
+    AttachAndWriteStdout(output);
 }

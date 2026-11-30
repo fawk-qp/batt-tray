@@ -18,6 +18,7 @@ constexpr UINT IDM_AUTOSTART = 2002;
 constexpr UINT IDM_EXIT = 2003;
 constexpr UINT IDM_HIDE_OFFLINE = 2004;
 constexpr UINT IDM_LOW_BATTERY_ALERT = 2005;
+constexpr UINT IDM_OPEN_SETTINGS_DIR = 2006;
 constexpr UINT IDM_HIST_CLEAR = 2010;
 constexpr UINT IDM_HIST_DEL_BASE = 2100;
 constexpr UINT IDM_DISCONNECT_BASE = 2200;
@@ -57,6 +58,8 @@ class TrayManager {
 public:
     bool Init(HWND hwnd);
     void ReaddIcons();
+    void InvalidateIcons();
+    void SyncIcons();
     bool Update(const std::array<DeviceState, 3>& states);
     void EvaluateLowBatteryAlerts(const std::array<DeviceState, 3>& states);
     void ShowLowBatteryToast(size_t slot, const std::wstring& title, const std::wstring& body, bool critical);
@@ -70,6 +73,7 @@ public:
 
     static bool IsAutostartEnabled();
     static bool ToggleAutostart();
+    static bool OpenSettingsDir(HWND hwnd);
 
 private:
     struct SlotCache {

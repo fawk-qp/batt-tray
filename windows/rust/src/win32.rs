@@ -40,9 +40,14 @@ pub const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const WM_DEVICECHANGE: u32 = 0x0219;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP: u32 = 0x8000;
+
+pub const PBT_APMRESUMESUSPEND: usize = 0x0007;
+pub const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+pub const SW_SHOWNORMAL: i32 = 1;
 
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *mut c_void = -4isize as *mut c_void;
 
@@ -91,6 +96,7 @@ pub const REG_SZ: u32 = 1;
 pub const REG_DWORD: u32 = 4;
 
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -100,10 +106,14 @@ pub const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 pub const CREATE_NEW: u32 = 1;
 pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+pub const FILE_TYPE_DISK: u32 = 0x0001;
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+pub const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
 
@@ -122,6 +132,8 @@ pub const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
 pub const BLUETOOTH_GATT_FLAG_NONE: u32 = 0x0000_0000;
 
 pub const COINIT_MULTITHREADED: u32 = 0x0;
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
 pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
 pub const STGM_READ: u32 = 0x0;
 pub const VT_LPWSTR: u16 = 31;
@@ -526,6 +538,18 @@ extern "system" {
         hFile: HANDLE,
         lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
     ) -> BOOL;
+    pub fn GetFileType(hFile: HANDLE) -> u32;
+    pub fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *mut i64) -> BOOL;
+    pub fn AttachConsole(dwProcessId: u32) -> BOOL;
+    pub fn GetStdHandle(nStdHandle: u32) -> HANDLE;
+    pub fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut u32) -> BOOL;
+    pub fn WriteConsoleW(
+        hConsoleOutput: HANDLE,
+        lpBuffer: *const u16,
+        nNumberOfCharsToWrite: u32,
+        lpNumberOfCharsWritten: *mut u32,
+        lpReserved: *mut c_void,
+    ) -> BOOL;
     pub fn DeleteFileW(lpFileName: *const u16) -> BOOL;
     pub fn MoveFileExW(
         lpExistingFileName: *const u16,
@@ -647,6 +671,14 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconW(dwMessage: u32, lpData: *mut NOTIFYICONDATAW) -> BOOL;
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
 }
 
 #[link(name = "advapi32")]

@@ -87,6 +87,23 @@ unsafe extern "C" fn sys_filter(_: *mut DBusConnection, msg: *mut DBusMessage, _
             let iface = CStr::from_ptr(p).to_string_lossy();
             if iface == "org.freedesktop.UPower" || iface == "org.freedesktop.DBus.Properties" {
                 sni::schedule_scan(DEBOUNCE);
+            } else if iface == "org.freedesktop.login1.Manager"
+                && dbus_message_is_signal(
+                    msg,
+                    b"org.freedesktop.login1.Manager\0".as_ptr() as *const c_char,
+                    b"PrepareForSleep\0".as_ptr() as *const c_char,
+                ) != 0
+            {
+                let mut it = zero_iter();
+                if dbus_message_iter_init(msg, &mut it) != 0
+                    && dbus_message_iter_get_arg_type(&mut it) == DBUS_TYPE_BOOLEAN
+                {
+                    let mut going_to_sleep = 0u32;
+                    dbus_message_iter_get_basic(&mut it, &mut going_to_sleep as *mut u32 as *mut c_void);
+                    if going_to_sleep == 0 {
+                        sni::schedule_scan(DEBOUNCE);
+                    }
+                }
             }
         }
     }
@@ -134,6 +151,7 @@ fn main() {
                 dbus_connection_set_exit_on_disconnect(sys_bus, 0);
                 dbus_bus_add_match(sys_bus, b"type='signal',sender='org.freedesktop.UPower'\0".as_ptr() as *const c_char, null_mut());
                 dbus_bus_add_match(sys_bus, b"type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'\0".as_ptr() as *const c_char, null_mut());
+                dbus_bus_add_match(sys_bus, b"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'\0".as_ptr() as *const c_char, null_mut());
                 dbus_connection_add_filter(sys_bus, sys_filter, null_mut(), None);
             }
         }

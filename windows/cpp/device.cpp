@@ -120,14 +120,15 @@ DeviceKind ClassifyDevice(const std::wstring& name, const std::wstring& pnpClass
     if (ContainsAny(low, {
             L"keyboard", L"kbd", L"keychron", L"nuphy", L"akko", L"wooting", L"anne pro", L"rk61", L"rk84",
             L"mx keys", L"k380", L"k780", L"g915", L"g715", L"apex pro", L"blackwidow", L"huntsman",
-            L"magic keyboard", L"клавиатур"})) {
+            L"magic keyboard", L"aula f", L"клавиатур"})) {
         return DeviceKind::Keyboard;
     }
 
     if (ContainsAny(low, {
             L"mouse", L"mx master", L"mx anywhere", L"g pro", L"superlight", L"g305", L"g304", L"g502",
             L"viper", L"deathadder", L"basilisk", L"orochi", L"aerox", L"lamzu", L"pulsar",
-            L"attack shark", L"vgn", L"m720", L"m650", L"pebble", L"trackball", L"мышь"})) {
+            L"attack shark", L"vgn", L"vxe r1", L"vxe mad", L"atk f1", L"atk x1", L"atk a9",
+            L"zaopin", L"scyrox", L"dareu a950", L"m720", L"m650", L"pebble", L"trackball", L"мышь"})) {
         return DeviceKind::Mouse;
     }
 

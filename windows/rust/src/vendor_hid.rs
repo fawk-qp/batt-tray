@@ -1,14 +1,20 @@
 use crate::device::{classify_device, sanitize_device_text, store_candidate, DeviceEntry, DeviceKind, DeviceState};
+use crate::history::{is_reparse_point, DeviceHistory};
 use crate::win32::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
 const VID_LOGITECH: u16 = 0x046D;
 const VID_RAZER: u16 = 0x1532;
 const HIDPP_SW_ID: u8 = 0x0B;
+const COMPX_TIMEOUT_MS: u32 = 400;
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CUSTOM_DEVICES_BYTES: i64 = 65_536;
 
 struct HandleGuard(HANDLE);
 impl Drop for HandleGuard {
@@ -102,14 +108,231 @@ const COMPX_PIDS: &[CompxPidSpec] = &[
     CompxPidSpec { vid: 0x373B, pid: 0x1040, name: "VXE MAD R" },
     CompxPidSpec { vid: 0x373B, pid: 0x1031, name: "ATK F1 Ultimate" },
     CompxPidSpec { vid: 0x373B, pid: 0x11D9, name: "ATK A9 Ultimate" },
+    CompxPidSpec { vid: 0x373B, pid: 0x101B, name: "ATK X1 Ultimate" },
     CompxPidSpec { vid: 0x3554, pid: 0xF524, name: "Zaopin Z2 Mini" },
     CompxPidSpec { vid: 0x3554, pid: 0xF5F7, name: "Scyrox V8" },
     CompxPidSpec { vid: 0x260D, pid: 0x1175, name: "Dareu A950" },
     CompxPidSpec { vid: 0x260D, pid: 0x1154, name: "Dareu A950" },
 ];
 
+const COMPX20_PIDS: &[CompxPidSpec] = &[
+    CompxPidSpec { vid: 0x3554, pid: 0xFA09, name: "Aula F75" },
+];
+
 fn lookup_compx_pid(vid: u16, pid: u16) -> Option<CompxPidSpec> {
     COMPX_PIDS.iter().copied().find(|s| s.vid == vid && s.pid == pid)
+}
+
+fn lookup_compx20_pid(vid: u16, pid: u16) -> Option<CompxPidSpec> {
+    COMPX20_PIDS.iter().copied().find(|s| s.vid == vid && s.pid == pid)
+}
+
+fn is_compx17_vid(vid: u16) -> bool {
+    matches!(vid, 0x3554 | 0x373B)
+}
+
+fn is_compx20_vid(vid: u16) -> bool {
+    matches!(vid, 0x3554 | 0x373B | 0x258A | 0x41E4)
+}
+
+fn is_known_vendor_vid(vid: u16) -> bool {
+    matches!(vid, VID_LOGITECH | VID_RAZER | 0x3554 | 0x373B | 0x258A | 0x41E4 | 0x260D)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomProtocol {
+    Hidpp,
+    Razer91,
+    Compx17,
+    Compx20,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomDeviceSpec {
+    pub vid: u16,
+    pub pid: u16,
+    pub protocol: CustomProtocol,
+    pub slot: Option<DeviceKind>,
+    pub razer_tx_id: Option<u8>,
+    pub hidpp_receiver: Option<bool>,
+    pub name: String,
+}
+
+fn parse_hex_u16(raw: &str) -> Option<u16> {
+    let t = raw.trim();
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if hex.is_empty() || hex.len() > 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
+}
+
+pub fn parse_custom_devices_tsv(raw: &str) -> Vec<CustomDeviceSpec> {
+    let mut out: Vec<CustomDeviceSpec> = Vec::new();
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+
+    for line in raw.lines() {
+        if out.len() >= MAX_CACHE_ENTRIES {
+            break;
+        }
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let mut cols = line.split('\t');
+        let (Some(vid_s), Some(pid_s), Some(proto_s), Some(slot_s), Some(param_s), Some(name_s)) =
+            (cols.next(), cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if cols.next().is_some() {
+            continue;
+        }
+
+        let Some(vid) = parse_hex_u16(vid_s) else {
+            continue;
+        };
+        let Some(pid) = parse_hex_u16(pid_s) else {
+            continue;
+        };
+
+        let protocol = match proto_s.trim().to_ascii_lowercase().as_str() {
+            "hidpp" => CustomProtocol::Hidpp,
+            "razer91" => CustomProtocol::Razer91,
+            "compx17" => CustomProtocol::Compx17,
+            "compx20" => CustomProtocol::Compx20,
+            _ => continue,
+        };
+
+        let slot = match slot_s.trim().to_ascii_lowercase().as_str() {
+            "mouse" => Some(DeviceKind::Mouse),
+            "keyboard" => Some(DeviceKind::Keyboard),
+            "headset" => Some(DeviceKind::Headphones),
+            "" | "-" => None,
+            _ => continue,
+        };
+
+        let param_low = param_s.trim().to_ascii_lowercase();
+        let mut razer_tx_id = None;
+        let mut hidpp_receiver = None;
+        if !param_low.is_empty() && param_low != "-" && param_low != "auto" {
+            match protocol {
+                CustomProtocol::Razer91 => {
+                    let hex = param_low.strip_prefix("0x").unwrap_or(&param_low);
+                    if hex.is_empty() || hex.len() > 2 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    let Ok(tx) = u8::from_str_radix(hex, 16) else {
+                        continue;
+                    };
+                    if tx == 0 {
+                        continue;
+                    }
+                    razer_tx_id = Some(tx);
+                }
+                CustomProtocol::Hidpp => {
+                    if param_low == "receiver" || param_low == "1" {
+                        hidpp_receiver = Some(true);
+                    } else if param_low == "direct" || param_low == "0" {
+                        hidpp_receiver = Some(false);
+                    } else {
+                        continue;
+                    }
+                }
+                CustomProtocol::Compx17 | CustomProtocol::Compx20 => {
+                    continue;
+                }
+            }
+        }
+
+        let name_clean = sanitize_device_text(name_s, 64);
+        let name = if name_clean == "-" { String::new() } else { name_clean };
+
+        let spec = CustomDeviceSpec {
+            vid,
+            pid,
+            protocol,
+            slot,
+            razer_tx_id,
+            hidpp_receiver,
+            name,
+        };
+        if let Some(existing) = out.iter_mut().find(|e| e.vid == vid && e.pid == pid) {
+            *existing = spec;
+        } else {
+            out.push(spec);
+        }
+    }
+
+    out
+}
+
+fn load_custom_devices() -> Vec<CustomDeviceSpec> {
+    let Some(dir) = DeviceHistory::storage_dir() else {
+        return Vec::new();
+    };
+    if is_reparse_point(&dir) {
+        return Vec::new();
+    }
+    let path = dir.join("devices.tsv");
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = HandleGuard(unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    });
+    if h.0 == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    unsafe {
+        if GetFileType(h.0) != FILE_TYPE_DISK {
+            return Vec::new();
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if GetFileInformationByHandle(h.0, &mut info) == 0 {
+            return Vec::new();
+        }
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+            return Vec::new();
+        }
+        let mut fsize: i64 = 0;
+        if GetFileSizeEx(h.0, &mut fsize) == 0 || fsize <= 0 || fsize > MAX_CUSTOM_DEVICES_BYTES {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; fsize as usize];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let mut read_bytes = 0u32;
+            let ok = ReadFile(
+                h.0,
+                buf[total..].as_mut_ptr() as *mut c_void,
+                (buf.len() - total) as u32,
+                &mut read_bytes,
+                null_mut(),
+            );
+            if ok == 0 || read_bytes == 0 {
+                break;
+            }
+            total += read_bytes as usize;
+        }
+        buf.truncate(total);
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            return Vec::new();
+        };
+        parse_custom_devices_tsv(text)
+    }
 }
 
 fn is_logitech_receiver_pid(pid: u16) -> bool {
@@ -125,6 +348,13 @@ unsafe fn read_hid_product_string(h: HANDLE) -> String {
     sanitize_device_text(&from_wide_slice(&buf), 64)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactStatus {
+    Matched,
+    TimedOut,
+    Error,
+}
+
 unsafe fn hid_transact_overlapped<F>(
     h: HANDLE,
     tx: &[u8],
@@ -132,13 +362,13 @@ unsafe fn hid_transact_overlapped<F>(
     min_match_len: usize,
     mut match_fn: F,
     total_timeout_ms: u32,
-) -> bool
+) -> TransactStatus
 where
     F: FnMut(&[u8]) -> bool,
 {
     let ev_w = EventGuard(CreateEventW(null_mut(), 1, 0, null()));
     if ev_w.0.is_null() {
-        return false;
+        return TransactStatus::Error;
     }
     let mut ov_w = OVERLAPPED { hEvent: ev_w.0, ..Default::default() };
     let mut written = 0u32;
@@ -151,22 +381,27 @@ where
     );
     if ok_w == 0 {
         if GetLastError() != ERROR_IO_PENDING {
-            return false;
+            return TransactStatus::Error;
         }
-        if WaitForSingleObject(ov_w.hEvent, total_timeout_ms) != WAIT_OBJECT_0 {
+        let wrc = WaitForSingleObject(ov_w.hEvent, total_timeout_ms);
+        if wrc != WAIT_OBJECT_0 {
             CancelIoEx(h, &mut ov_w);
             GetOverlappedResult(h, &mut ov_w, &mut written, 1);
-            return false;
+            return if wrc == WAIT_TIMEOUT {
+                TransactStatus::TimedOut
+            } else {
+                TransactStatus::Error
+            };
         }
         if GetOverlappedResult(h, &mut ov_w, &mut written, 0) == 0 {
-            return false;
+            return TransactStatus::Error;
         }
     }
 
     let deadline = GetTickCount64() + total_timeout_ms as u64;
     let ev_r = EventGuard(CreateEventW(null_mut(), 1, 0, null()));
     if ev_r.0.is_null() {
-        return false;
+        return TransactStatus::Error;
     }
     let mut ov_r = OVERLAPPED { hEvent: ev_r.0, ..Default::default() };
 
@@ -182,25 +417,30 @@ where
         );
         if ok_r == 0 {
             if GetLastError() != ERROR_IO_PENDING {
-                break;
+                return TransactStatus::Error;
             }
             let now = GetTickCount64();
             let rem = deadline.saturating_sub(now) as u32;
-            if WaitForSingleObject(ov_r.hEvent, rem) != WAIT_OBJECT_0 {
+            let rrc = WaitForSingleObject(ov_r.hEvent, rem);
+            if rrc != WAIT_OBJECT_0 {
                 CancelIoEx(h, &mut ov_r);
                 GetOverlappedResult(h, &mut ov_r, &mut read_bytes, 1);
-                break;
+                return if rrc == WAIT_TIMEOUT {
+                    TransactStatus::TimedOut
+                } else {
+                    TransactStatus::Error
+                };
             }
             if GetOverlappedResult(h, &mut ov_r, &mut read_bytes, 0) == 0 {
-                break;
+                return TransactStatus::Error;
             }
         }
         let n = read_bytes as usize;
         if n >= min_match_len && n <= rx.len() && match_fn(&rx[..n]) {
-            return true;
+            return TransactStatus::Matched;
         }
     }
-    false
+    TransactStatus::TimedOut
 }
 
 pub fn voltage_to_percent(mv: i32) -> i32 {
@@ -326,6 +566,26 @@ pub fn parse_compx_battery_response(resp: &[u8]) -> Option<(i32, bool)> {
     Some((pct, charging))
 }
 
+pub fn build_compx20_battery_request() -> [u8; 20] {
+    let mut tx = [0u8; 20];
+    tx[0] = 0x13;
+    tx[1] = 0x4A;
+    tx[2] = 0x01;
+    tx[19] = 0x5E;
+    tx
+}
+
+pub fn parse_compx20_battery_response(resp: &[u8]) -> Option<(i32, bool)> {
+    if resp.len() < 20 || resp[0] != 0x13 || resp[1] != 0x4A || resp[2] != 0x01 {
+        return None;
+    }
+    let sum: u32 = resp[..19].iter().map(|&b| b as u32).sum();
+    if (sum & 0xFF) as u8 != resp[19] || resp[5] > 100 {
+        return None;
+    }
+    Some((resp[5] as i32, false))
+}
+
 unsafe fn hidpp_call(
     h: HANDLE,
     out_cap: usize,
@@ -344,7 +604,7 @@ unsafe fn hidpp_call(
     tx[4..4 + copy_len].copy_from_slice(&params[..copy_len]);
 
     let mut rx = vec![0u8; in_cap.max(20)];
-    let ok = hid_transact_overlapped(
+    let status = hid_transact_overlapped(
         h,
         &tx,
         &mut rx,
@@ -363,7 +623,7 @@ unsafe fn hidpp_call(
         },
         150,
     );
-    if !ok {
+    if status != TransactStatus::Matched {
         return Err(false);
     }
     if rx[2] == 0xFF || rx[2] == 0x8F {
@@ -448,17 +708,95 @@ unsafe fn hidpp_ping(
     out_cap: usize,
     in_cap: usize,
     dev_idx: u8,
-) -> bool {
+) -> Result<bool, bool> {
     let params = [0x00u8, 0x00u8, 0xAAu8];
     match hidpp_call(h, out_cap, in_cap, dev_idx, 0x00, 0x01, &params) {
-        Ok(resp) => parse_hidpp_ping_response(&resp),
-        Err(_) => false,
+        Ok(resp) => Ok(parse_hidpp_ping_response(&resp)),
+        Err(proto_err) => Err(proto_err),
     }
+}
+
+#[derive(Clone, Copy)]
+struct NegCacheEntry {
+    fail_count: u32,
+    backoff_until_ms: u64,
 }
 
 fn hidpp_cache() -> &'static Mutex<HashMap<String, HidppCacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<String, HidppCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn razer_tx_cache() -> &'static Mutex<HashMap<String, u8>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn neg_cache() -> &'static Mutex<HashMap<String, NegCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, NegCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn neg_backoff_ms(fail_count: u32) -> u64 {
+    match fail_count {
+        0 => 0,
+        1 => 240_000,
+        2 => 600_000,
+        _ => 1_800_000,
+    }
+}
+
+fn neg_should_skip(path_key: &str, now_ms: u64) -> bool {
+    let key = path_key.to_lowercase();
+    neg_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).copied())
+        .map(|e| now_ms < e.backoff_until_ms)
+        .unwrap_or(false)
+}
+
+fn neg_record_failure(path_key: &str, now_ms: u64) {
+    let key = path_key.to_lowercase();
+    if let Ok(mut g) = neg_cache().lock() {
+        if let Some(entry) = g.get_mut(&key) {
+            entry.fail_count = entry.fail_count.saturating_add(1);
+            entry.backoff_until_ms = now_ms.saturating_add(neg_backoff_ms(entry.fail_count));
+            return;
+        }
+        if g.len() >= MAX_CACHE_ENTRIES {
+            if let Some(evict_key) = g
+                .iter()
+                .min_by_key(|(_, e)| e.backoff_until_ms)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&evict_key);
+            }
+        }
+        g.insert(
+            key,
+            NegCacheEntry {
+                fail_count: 1,
+                backoff_until_ms: now_ms.saturating_add(neg_backoff_ms(1)),
+            },
+        );
+    }
+}
+
+fn neg_record_success(path_key: &str) {
+    let key = path_key.to_lowercase();
+    if let Ok(mut g) = neg_cache().lock() {
+        g.remove(&key);
+    }
+}
+
+pub fn reset_negative_cache() {
+    if let Ok(mut g) = neg_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = razer_tx_cache().lock() {
+        g.clear();
+    }
 }
 
 unsafe fn probe_logitech_hidpp(
@@ -468,7 +806,10 @@ unsafe fn probe_logitech_hidpp(
     pid: u16,
     out_cap: usize,
     in_cap: usize,
-) {
+    slot_override: Option<DeviceKind>,
+    hidpp_receiver: Option<bool>,
+    name_override: &str,
+) -> bool {
     let h = HandleGuard(CreateFileW(
         path_u16.as_ptr(),
         GENERIC_READ | GENERIC_WRITE,
@@ -479,16 +820,17 @@ unsafe fn probe_logitech_hidpp(
         null_mut(),
     ));
     if h.0 == INVALID_HANDLE_VALUE {
-        return;
+        return false;
     }
 
     let product_fallback = read_hid_product_string(h.0);
-    let is_receiver = is_logitech_receiver_pid(pid);
+    let is_receiver = hidpp_receiver.unwrap_or_else(|| is_logitech_receiver_pid(pid));
     let mut targets = vec![0xFFu8];
     if is_receiver {
         targets.extend(1u8..=6u8);
     }
 
+    let mut saw_reply = false;
     for dev_idx in targets {
         let cache_key = format!("{}#{}", path_key.to_lowercase(), dev_idx);
         let cached = hidpp_cache().lock().ok().and_then(|g| g.get(&cache_key).cloned());
@@ -496,9 +838,18 @@ unsafe fn probe_logitech_hidpp(
         if let Some(c) = cached.filter(|e| e.pinged) {
             let func_id = if c.bat_feat_id == 0x1004 { 0x01 } else { 0x00 };
             if let Ok(resp) = hidpp_call(h.0, out_cap, in_cap, dev_idx, c.bat_feat_idx, func_id, &[]) {
+                saw_reply = true;
                 if let Some((pct, charging)) = parse_hidpp_battery_response(c.bat_feat_id, &resp) {
-                    let name = if c.name.is_empty() { product_fallback.clone() } else { c.name };
-                    let mut k = c.kind;
+                    let name = if !is_receiver && !name_override.is_empty() {
+                        name_override.to_string()
+                    } else if !c.name.is_empty() {
+                        c.name
+                    } else if !name_override.is_empty() {
+                        name_override.to_string()
+                    } else {
+                        product_fallback.clone()
+                    };
+                    let mut k = slot_override.unwrap_or(c.kind);
                     if k == DeviceKind::Unknown {
                         k = classify_device(&name, "", 0);
                     }
@@ -528,8 +879,16 @@ unsafe fn probe_logitech_hidpp(
             continue;
         }
 
-        if !hidpp_ping(h.0, out_cap, in_cap, dev_idx) {
-            continue;
+        match hidpp_ping(h.0, out_cap, in_cap, dev_idx) {
+            Ok(true) => {
+                saw_reply = true;
+            }
+            Ok(false) => continue,
+            Err(true) => {
+                saw_reply = true;
+                continue;
+            }
+            Err(false) => continue,
         }
 
         let mut found = None;
@@ -565,11 +924,20 @@ unsafe fn probe_logitech_hidpp(
         };
 
         let (mut dev_name, mut dev_kind) = query_hidpp_device_info(h.0, out_cap, in_cap, dev_idx);
+        if !is_receiver && !name_override.is_empty() {
+            dev_name = name_override.to_string();
+        }
+        if dev_name.is_empty() && !name_override.is_empty() {
+            dev_name = name_override.to_string();
+        }
         if dev_name.is_empty() && !is_receiver {
             dev_name = product_fallback.clone();
         }
         if dev_name.is_empty() {
             dev_name = "Logitech Device".to_string();
+        }
+        if let Some(sk) = slot_override {
+            dev_kind = sk;
         }
         if dev_kind == DeviceKind::Unknown {
             dev_kind = classify_device(&dev_name, "", 0);
@@ -579,7 +947,7 @@ unsafe fn probe_logitech_hidpp(
         }
 
         if let Ok(mut g) = hidpp_cache().lock() {
-            if g.len() >= 64 {
+            if g.len() >= MAX_CACHE_ENTRIES {
                 g.clear();
             }
             g.insert(
@@ -613,6 +981,7 @@ unsafe fn probe_logitech_hidpp(
             break;
         }
     }
+    saw_reply
 }
 
 unsafe fn razer_feature_query(h: HANDLE, tx_id: u8, cmd_id: u8, resp: &mut [u8; 91]) -> bool {
@@ -639,25 +1008,90 @@ unsafe fn razer_feature_query(h: HANDLE, tx_id: u8, cmd_id: u8, resp: &mut [u8; 
         && resp[89] == razer_calc_crc(resp)
 }
 
-unsafe fn probe_razer_device(out: &mut [DeviceState; 3], h: HANDLE, spec: RazerPidSpec) {
-    let mut resp = [0u8; 91];
-    if !razer_feature_query(h, spec.tx_id, 0x80, &mut resp) {
-        return;
-    }
-    let Some(pct) = parse_razer_battery_response(&resp, spec.tx_id) else {
-        return;
+unsafe fn probe_razer_device(
+    out: &mut [DeviceState; 3],
+    h: HANDLE,
+    path_key: &str,
+    spec: Option<RazerPidSpec>,
+    slot_override: Option<DeviceKind>,
+    tx_override: Option<u8>,
+    name_override: &str,
+) -> bool {
+    let path_low = path_key.to_lowercase();
+    let cached_tx = if tx_override.is_none() && spec.is_none() {
+        razer_tx_cache().lock().ok().and_then(|g| g.get(&path_low).copied())
+    } else {
+        None
     };
-    let mut ch_resp = [0u8; 91];
-    let charging = razer_feature_query(h, spec.tx_id, 0x84, &mut ch_resp) && ch_resp[10] != 0;
 
-    let mut name = read_hid_product_string(h);
-    if name.is_empty() {
-        name = spec.name.to_string();
+    let mut candidates: Vec<u8> = Vec::with_capacity(3);
+    if let Some(tx) = tx_override {
+        candidates.push(tx);
+    } else if let Some(sp) = spec {
+        candidates.push(sp.tx_id);
+    } else {
+        if let Some(tx) = cached_tx {
+            candidates.push(tx);
+        }
+        for tx in [0x1Fu8, 0x3Fu8] {
+            if !candidates.contains(&tx) {
+                candidates.push(tx);
+            }
+        }
     }
+
+    let mut resp = [0u8; 91];
+    let mut found: Option<(u8, i32)> = None;
+    for tx_id in candidates {
+        if razer_feature_query(h, tx_id, 0x80, &mut resp) {
+            if let Some(pct) = parse_razer_battery_response(&resp, tx_id) {
+                found = Some((tx_id, pct));
+                break;
+            }
+        }
+        if cached_tx == Some(tx_id) {
+            if let Ok(mut g) = razer_tx_cache().lock() {
+                g.remove(&path_low);
+            }
+        }
+    }
+    let Some((tx_id, pct)) = found else {
+        return false;
+    };
+
+    if tx_override.is_none() && spec.is_none() {
+        if let Ok(mut g) = razer_tx_cache().lock() {
+            if g.len() >= MAX_CACHE_ENTRIES {
+                g.clear();
+            }
+            g.insert(path_low, tx_id);
+        }
+    }
+
+    let mut ch_resp = [0u8; 91];
+    let charging = razer_feature_query(h, tx_id, 0x84, &mut ch_resp) && ch_resp[10] != 0;
+
+    let mut name = if !name_override.is_empty() {
+        name_override.to_string()
+    } else {
+        read_hid_product_string(h)
+    };
+    if name.is_empty() {
+        name = spec.map(|s| s.name).unwrap_or("Razer Wireless Device").to_string();
+    }
+
+    let kind = if let Some(k) = slot_override {
+        k
+    } else if let Some(sp) = spec {
+        sp.kind
+    } else {
+        let cls = classify_device(&name, "", 0);
+        if cls != DeviceKind::Unknown { cls } else { DeviceKind::Mouse }
+    };
 
     store_candidate(
         out,
-        spec.kind,
+        kind,
         DeviceEntry {
             key: String::new(),
             name,
@@ -669,15 +1103,22 @@ unsafe fn probe_razer_device(out: &mut [DeviceState; 3], h: HANDLE, spec: RazerP
             connected: true,
         },
     );
+    true
 }
 
-unsafe fn probe_compx_device(
+unsafe fn probe_compx_protocol(
     out: &mut [DeviceState; 3],
     path_u16: &[u16],
-    spec: CompxPidSpec,
+    tx_proto: &[u8],
+    min_len: usize,
+    parse_fn: fn(&[u8]) -> Option<(i32, bool)>,
+    default_kind: DeviceKind,
+    fallback_name: &str,
+    slot_override: Option<DeviceKind>,
+    name_override: &str,
     out_cap: usize,
     in_cap: usize,
-) {
+) -> bool {
     let h = HandleGuard(CreateFileW(
         path_u16.as_ptr(),
         GENERIC_READ | GENERIC_WRITE,
@@ -688,37 +1129,59 @@ unsafe fn probe_compx_device(
         null_mut(),
     ));
     if h.0 == INVALID_HANDLE_VALUE {
-        return;
+        return false;
     }
 
-    let req = build_compx_battery_request();
-    let mut tx = vec![0u8; out_cap.max(17)];
-    tx[..17].copy_from_slice(&req);
+    let mut tx = vec![0u8; out_cap.max(min_len)];
+    tx[..tx_proto.len()].copy_from_slice(tx_proto);
+    let mut rx = vec![0u8; in_cap.max(min_len)];
 
-    let mut rx = vec![0u8; in_cap.max(17)];
-    let ok = hid_transact_overlapped(
-        h.0,
-        &tx,
-        &mut rx,
-        17,
-        |r| parse_compx_battery_response(r).is_some(),
-        150,
-    );
-    if !ok {
-        return;
+    let mut matched = false;
+    for attempt in 0..2 {
+        let status = hid_transact_overlapped(
+            h.0,
+            &tx,
+            &mut rx,
+            min_len,
+            |r| parse_fn(r).is_some(),
+            COMPX_TIMEOUT_MS,
+        );
+        match status {
+            TransactStatus::Matched => {
+                matched = true;
+                break;
+            }
+            TransactStatus::TimedOut if attempt == 0 => continue,
+            _ => break,
+        }
     }
-    let Some((pct, charging)) = parse_compx_battery_response(&rx) else {
-        return;
+    if !matched {
+        return false;
+    }
+
+    let Some((pct, charging)) = parse_fn(&rx) else {
+        return false;
     };
 
-    let mut name = read_hid_product_string(h.0);
+    let mut name = if !name_override.is_empty() {
+        name_override.to_string()
+    } else {
+        read_hid_product_string(h.0)
+    };
     if name.is_empty() {
-        name = spec.name.to_string();
+        name = fallback_name.to_string();
     }
+
+    let kind = if let Some(k) = slot_override {
+        k
+    } else {
+        let cls = classify_device(&name, "", 0);
+        if cls != DeviceKind::Unknown { cls } else { default_kind }
+    };
 
     store_candidate(
         out,
-        DeviceKind::Mouse,
+        kind,
         DeviceEntry {
             key: String::new(),
             name,
@@ -730,9 +1193,13 @@ unsafe fn probe_compx_device(
             connected: true,
         },
     );
+    true
 }
 
-pub unsafe fn scan_vendor_hid_devices(out: &mut [DeviceState; 3]) {
+unsafe fn enumerate_hid_interfaces<F>(mut cb: F)
+where
+    F: FnMut(HANDLE, &[u16], &str, &HIDD_ATTRIBUTES, &HIDP_CAPS),
+{
     let mut hid_guid = GUID::default();
     HidD_GetHidGuid(&mut hid_guid);
 
@@ -817,46 +1284,280 @@ pub unsafe fn scan_vendor_hid_devices(out: &mut [DeviceState; 3]) {
             continue;
         }
 
+        cb(probe_h.0, &path_buf, &path_key, &attrs, &caps);
+    }
+}
+
+pub unsafe fn scan_vendor_hid_devices(out: &mut [DeviceState; 3]) {
+    let custom_devices = load_custom_devices();
+    let now_ms = GetTickCount64();
+
+    enumerate_hid_interfaces(|probe_h, path_buf, path_key, attrs, caps| {
+        if let Some(custom) = custom_devices
+            .iter()
+            .find(|c| c.vid == attrs.VendorID && c.pid == attrs.ProductID)
+        {
+            let iface_ok = match custom.protocol {
+                CustomProtocol::Hidpp => {
+                    caps.UsagePage == 0xFF00
+                        && (caps.Usage == 0x0001 || caps.Usage == 0x0002)
+                        && caps.InputReportByteLength >= 20
+                        && caps.OutputReportByteLength >= 20
+                }
+                CustomProtocol::Razer91 => caps.FeatureReportByteLength == 91,
+                CustomProtocol::Compx17 => {
+                    caps.UsagePage == 0xFF02
+                        && caps.Usage == 0x0002
+                        && caps.InputReportByteLength >= 17
+                        && caps.OutputReportByteLength >= 17
+                }
+                CustomProtocol::Compx20 => {
+                    caps.UsagePage == 0xFF02
+                        && caps.Usage == 0x0002
+                        && caps.InputReportByteLength >= 20
+                        && caps.OutputReportByteLength >= 20
+                }
+            };
+            if !iface_ok || neg_should_skip(path_key, now_ms) {
+                return;
+            }
+            let ok = match custom.protocol {
+                CustomProtocol::Hidpp => probe_logitech_hidpp(
+                    out,
+                    path_buf,
+                    path_key,
+                    attrs.ProductID,
+                    caps.OutputReportByteLength as usize,
+                    caps.InputReportByteLength as usize,
+                    custom.slot,
+                    custom.hidpp_receiver,
+                    &custom.name,
+                ),
+                CustomProtocol::Razer91 => probe_razer_device(
+                    out,
+                    probe_h,
+                    path_key,
+                    lookup_razer_pid(attrs.ProductID),
+                    custom.slot,
+                    custom.razer_tx_id,
+                    &custom.name,
+                ),
+                CustomProtocol::Compx17 => {
+                    let req = build_compx_battery_request();
+                    let fallback = lookup_compx_pid(attrs.VendorID, attrs.ProductID)
+                        .map(|s| s.name)
+                        .unwrap_or("Wireless Mouse");
+                    probe_compx_protocol(
+                        out,
+                        path_buf,
+                        &req,
+                        17,
+                        parse_compx_battery_response,
+                        DeviceKind::Mouse,
+                        fallback,
+                        custom.slot,
+                        &custom.name,
+                        caps.OutputReportByteLength as usize,
+                        caps.InputReportByteLength as usize,
+                    )
+                }
+                CustomProtocol::Compx20 => {
+                    let req = build_compx20_battery_request();
+                    let fallback = lookup_compx20_pid(attrs.VendorID, attrs.ProductID)
+                        .map(|s| s.name)
+                        .unwrap_or("Wireless Keyboard");
+                    probe_compx_protocol(
+                        out,
+                        path_buf,
+                        &req,
+                        20,
+                        parse_compx20_battery_response,
+                        DeviceKind::Keyboard,
+                        fallback,
+                        custom.slot,
+                        &custom.name,
+                        caps.OutputReportByteLength as usize,
+                        caps.InputReportByteLength as usize,
+                    )
+                }
+            };
+            if ok {
+                neg_record_success(path_key);
+            } else {
+                neg_record_failure(path_key, now_ms);
+            }
+            return;
+        }
+
         if attrs.VendorID == VID_LOGITECH
             && caps.UsagePage == 0xFF00
             && (caps.Usage == 0x0001 || caps.Usage == 0x0002)
             && caps.InputReportByteLength >= 20
             && caps.OutputReportByteLength >= 20
         {
-            probe_logitech_hidpp(
-                out,
-                &path_buf,
-                &path_key,
-                attrs.ProductID,
-                caps.OutputReportByteLength as usize,
-                caps.InputReportByteLength as usize,
-            );
-            continue;
+            if !neg_should_skip(path_key, now_ms) {
+                let ok = probe_logitech_hidpp(
+                    out,
+                    path_buf,
+                    path_key,
+                    attrs.ProductID,
+                    caps.OutputReportByteLength as usize,
+                    caps.InputReportByteLength as usize,
+                    None,
+                    None,
+                    "",
+                );
+                if ok {
+                    neg_record_success(path_key);
+                } else {
+                    neg_record_failure(path_key, now_ms);
+                }
+            }
+            return;
         }
 
         if attrs.VendorID == VID_RAZER && caps.FeatureReportByteLength == 91 {
-            if let Some(spec) = lookup_razer_pid(attrs.ProductID) {
-                probe_razer_device(out, probe_h.0, spec);
+            if !neg_should_skip(path_key, now_ms) {
+                let spec = lookup_razer_pid(attrs.ProductID);
+                let ok = probe_razer_device(out, probe_h, path_key, spec, None, None, "");
+                if ok {
+                    neg_record_success(path_key);
+                } else {
+                    neg_record_failure(path_key, now_ms);
+                }
             }
-            continue;
+            return;
         }
 
+        let spec17 = lookup_compx_pid(attrs.VendorID, attrs.ProductID);
         if caps.UsagePage == 0xFF02
             && caps.Usage == 0x0002
-            && caps.InputReportByteLength >= 17
-            && caps.OutputReportByteLength >= 17
+            && ((is_compx17_vid(attrs.VendorID)
+                && caps.InputReportByteLength == 17
+                && caps.OutputReportByteLength == 17)
+                || (spec17.is_some()
+                    && caps.InputReportByteLength >= 17
+                    && caps.OutputReportByteLength >= 17))
         {
-            if let Some(spec) = lookup_compx_pid(attrs.VendorID, attrs.ProductID) {
-                probe_compx_device(
+            if !neg_should_skip(path_key, now_ms) {
+                let req = build_compx_battery_request();
+                let ok = probe_compx_protocol(
                     out,
-                    &path_buf,
-                    spec,
+                    path_buf,
+                    &req,
+                    17,
+                    parse_compx_battery_response,
+                    DeviceKind::Mouse,
+                    spec17.map(|s| s.name).unwrap_or("Wireless Mouse"),
+                    None,
+                    "",
                     caps.OutputReportByteLength as usize,
                     caps.InputReportByteLength as usize,
                 );
+                if ok {
+                    neg_record_success(path_key);
+                } else {
+                    neg_record_failure(path_key, now_ms);
+                }
+            }
+            return;
+        }
+
+        let spec20 = lookup_compx20_pid(attrs.VendorID, attrs.ProductID);
+        if caps.UsagePage == 0xFF02
+            && caps.Usage == 0x0002
+            && ((is_compx20_vid(attrs.VendorID)
+                && caps.InputReportByteLength == 20
+                && caps.OutputReportByteLength == 20)
+                || (spec20.is_some()
+                    && caps.InputReportByteLength >= 20
+                    && caps.OutputReportByteLength >= 20))
+        {
+            if !neg_should_skip(path_key, now_ms) {
+                let req = build_compx20_battery_request();
+                let ok = probe_compx_protocol(
+                    out,
+                    path_buf,
+                    &req,
+                    20,
+                    parse_compx20_battery_response,
+                    DeviceKind::Keyboard,
+                    spec20.map(|s| s.name).unwrap_or("Wireless Keyboard"),
+                    None,
+                    "",
+                    caps.OutputReportByteLength as usize,
+                    caps.InputReportByteLength as usize,
+                );
+                if ok {
+                    neg_record_success(path_key);
+                } else {
+                    neg_record_failure(path_key, now_ms);
+                }
             }
         }
+    });
+}
+
+unsafe fn attach_and_write_stdout(text: &str) {
+    let mut out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if out_h.is_null() || out_h == INVALID_HANDLE_VALUE || GetFileType(out_h) == 0 {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        out_h = GetStdHandle(STD_OUTPUT_HANDLE);
     }
+    if out_h.is_null() || out_h == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut mode = 0u32;
+    if GetConsoleMode(out_h, &mut mode) != 0 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut written = 0u32;
+        WriteConsoleW(out_h, wide.as_ptr(), wide.len() as u32, &mut written, null_mut());
+    } else {
+        let bytes = text.as_bytes();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let mut written = 0u32;
+            let chunk = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+            if WriteFile(out_h, bytes[offset..].as_ptr() as *const c_void, chunk, &mut written, null_mut()) == 0
+                || written == 0
+            {
+                break;
+            }
+            offset += written as usize;
+        }
+    }
+}
+
+pub unsafe fn dump_hid_devices() {
+    let custom_devices = load_custom_devices();
+    let mut output = String::new();
+    enumerate_hid_interfaces(|probe_h, _path_buf, _path_key, attrs, caps| {
+        let is_custom = custom_devices.iter().any(|c| c.vid == attrs.VendorID);
+        if caps.UsagePage < 0xFF00 && !is_known_vendor_vid(attrs.VendorID) && !is_custom {
+            return;
+        }
+        let raw_name = read_hid_product_string(probe_h);
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| if c == '"' || c == '\\' { '\'' } else { c })
+            .collect();
+        let _ = writeln!(
+            output,
+            "VID={:04X} PID={:04X} Page={:04X} Usage={:04X} In={} Out={} Feat={} Name=\"{}\"",
+            attrs.VendorID,
+            attrs.ProductID,
+            caps.UsagePage,
+            caps.Usage,
+            caps.InputReportByteLength,
+            caps.OutputReportByteLength,
+            caps.FeatureReportByteLength,
+            safe_name,
+        );
+    });
+    if output.is_empty() {
+        output.push_str("# no matching HID interfaces\n");
+    }
+    attach_and_write_stdout(&output);
 }
 
 #[cfg(test)]
@@ -953,5 +1654,100 @@ mod tests {
 
         resp[16] ^= 0xFF;
         assert_eq!(parse_compx_battery_response(&resp), None);
+    }
+
+    #[test]
+    fn compx20_request_and_response() {
+        let req = build_compx20_battery_request();
+        let req_sum: u32 = req[..19].iter().map(|&b| b as u32).sum();
+        assert_eq!(req_sum & 0xFF, 0x5E);
+        assert_eq!(req[19], 0x5E);
+
+        let mut resp = [0u8; 20];
+        resp[0] = 0x13;
+        resp[1] = 0x4A;
+        resp[2] = 0x01;
+        resp[4] = 0x02;
+        resp[5] = 0x60;
+        resp[6] = 0x01;
+        resp[19] = 0xC1;
+        assert_eq!(parse_compx20_battery_response(&resp), Some((96, false)));
+
+        let mut bad_crc = resp;
+        bad_crc[19] ^= 0x01;
+        assert_eq!(parse_compx20_battery_response(&bad_crc), None);
+
+        let mut bad_pct = resp;
+        bad_pct[5] = 101;
+        let s: u32 = bad_pct[..19].iter().map(|&b| b as u32).sum();
+        bad_pct[19] = (s & 0xFF) as u8;
+        assert_eq!(parse_compx20_battery_response(&bad_pct), None);
+
+        assert_eq!(parse_compx20_battery_response(&resp[..19]), None);
+    }
+
+    #[test]
+    fn custom_devices_tsv_parsing() {
+        let tsv = "\u{FEFF}# header comment\r\n\
+                   \r\n\
+                     # indented comment\n\
+                   3554\tFA09\tcompx20\tkeyboard\t-\tAula F75\r\n\
+                   0x1532\t0x00C0\trazer91\tmouse\t0x1F\tRazer Viper V3 Pro\n\
+                   046D\tC548\thidpp\t-\treceiver\tLogitech Bolt\n\
+                   3554\tFA09\tbadproto\tkeyboard\t-\tBad Proto\n\
+                   3554\tFA09\tcompx20\tspeaker\t-\tBad Slot\n\
+                   3554\tFA09\tcompx20\tkeyboard\t-\tExtra\tField\n\
+                   3554\tFA09\tcompx20\tkeyboard\t134A\tBad Param\n\
+                   3554\tFA09\tcompx20\tkeyboard\n";
+
+        let specs = parse_custom_devices_tsv(tsv);
+        assert_eq!(specs.len(), 3);
+
+        assert_eq!(
+            specs[0],
+            CustomDeviceSpec {
+                vid: 0x3554,
+                pid: 0xFA09,
+                protocol: CustomProtocol::Compx20,
+                slot: Some(DeviceKind::Keyboard),
+                razer_tx_id: None,
+                hidpp_receiver: None,
+                name: "Aula F75".to_string(),
+            }
+        );
+        assert_eq!(specs[1].protocol, CustomProtocol::Razer91);
+        assert_eq!(specs[1].razer_tx_id, Some(0x1F));
+        assert_eq!(specs[1].slot, Some(DeviceKind::Mouse));
+
+        assert_eq!(specs[2].protocol, CustomProtocol::Hidpp);
+        assert_eq!(specs[2].slot, None);
+        assert_eq!(specs[2].hidpp_receiver, Some(true));
+    }
+
+    #[test]
+    fn negative_cache_backoff_and_reset() {
+        reset_negative_cache();
+        let path = "\\\\?\\hid#vid_3554&pid_fa09#test";
+        assert!(!neg_should_skip(path, 1_000));
+
+        neg_record_failure(path, 1_000);
+        assert!(neg_should_skip(path, 1_000 + 100_000));
+        assert!(!neg_should_skip(path, 1_000 + 240_000));
+
+        neg_record_failure(path, 300_000);
+        assert!(neg_should_skip(path, 300_000 + 500_000));
+        assert!(!neg_should_skip(path, 300_000 + 600_000));
+
+        neg_record_success(path);
+        assert!(!neg_should_skip(path, 300_000));
+
+        for i in 0..70 {
+            neg_record_failure(&format!("\\\\?\\hid#dev_{}", i), 10_000 + i as u64);
+        }
+        let len = neg_cache().lock().unwrap().len();
+        assert_eq!(len, MAX_CACHE_ENTRIES);
+
+        reset_negative_cache();
+        assert_eq!(neg_cache().lock().unwrap().len(), 0);
     }
 }
