@@ -1,10 +1,19 @@
-# batt-tray
+<p align="center">
+  <img src="./assets/banner.svg" alt="batt-tray — Native Wireless Peripheral Battery Monitor" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/fawk-qp/batt-tray/build.yml?branch=main&style=flat-square&label=Build%20Release%20Binaries&labelColor=090B10&color=34D399" alt="Build Release Binaries" /></a>
+  <img src="https://img.shields.io/badge/Rust%20%2B%20C%2B%2B17-Win32%20%2F%20libdbus-090B10?style=flat-square&labelColor=00F0FF&logo=rust&logoColor=090B10" alt="Rust + C++17" />
+  <img src="https://img.shields.io/badge/Idle%20RAM-4.23%20MB%20WS-090B10?style=flat-square&labelColor=8B5CF6" alt="4.23 MB Idle WS" />
+  <img src="https://img.shields.io/badge/Tests-17%20Rust%20%2B%20C%2B%2B-090B10?style=flat-square&labelColor=FF2A85" alt="17 Rust + C++ Tests" />
+  <img src="https://img.shields.io/badge/Provenance-SHA256%20%2B%20Attested-090B10?style=flat-square&labelColor=E2E8F0" alt="SHA256 + Attested" />
+  <img src="https://img.shields.io/badge/License-MIT-090B10?style=flat-square&labelColor=34D399" alt="MIT License" />
+</p>
 
 > **What it is:** a tiny tray utility that shows battery level for wireless mice, keyboards and headphones.
 > **Why:** replaces vendor bloatware — one tray icon per device kind, a few MB of RAM, zero runtime dependencies.
 > **Run it:** Windows `scoop install batt-tray/batt-tray` (or `build.bat`); Linux `./linux/build.sh` then `batt-tray-linux-cpp`.
-
-[![Build Release Binaries](https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml/badge.svg)](https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml)
 
 Small tray utility that shows battery level for wireless mice, keyboards and headphones. One tray icon per device kind; right-click for refresh, autostart and exit.
 
@@ -12,6 +21,10 @@ Small tray utility that shows battery level for wireless mice, keyboards and hea
 - Linux: `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over raw libdbus, no GTK/Qt. Works on KDE, GNOME AppIndicator, Waybar/Hyprland/Sway, XFCE. Supports UPower, BlueZ, `hidpp_battery_*`, and Apple Continuity BLE (`0x004C`).
 
 Hiding empty slots on Windows can be toggled from the tray menu (keeps one anchor icon when nothing is connected), and low-battery alerts (`<=15%` / `<=5%`) can be muted per session or in the menu. Disconnected devices stay in a small history file (`~/.local/state/batt-tray/history.tsv` on Linux, `%LOCALAPPDATA%\BattTray` on Windows) and can be dropped from the tray menu. It is plaintext, you can just delete it.
+
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Install (Windows Scoop)
 
@@ -49,6 +62,10 @@ systemctl --user enable --now batt-tray
 
 Flags: `--hide-offline` marks disconnected devices as passive instead of dropping them, `--no-notify` disables low-battery desktop notifications, `--airpods-ble` opts in to unpaired Apple Continuity BLE battery beacons on Linux, `--demo` runs on synthetic data without touching hardware or D-Bus.
 
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
+
 ## Windows CLI & scripting
 
 Launching `batt-tray-win-cpp.exe` or `batt-tray-win-rust.exe` with no arguments starts the silent Windows tray application. Passing snapshot or diagnostic flags runs in CLI mode without touching an active tray instance:
@@ -79,6 +96,10 @@ gh attestation verify batt-tray-win-rust.exe -R fawk-qp/batt-tray
 
 `gh attestation verify` is the part that actually proves where the binary came from.
 
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
+
 ## Memory footprint
 
 No managed runtime, no GUI toolkit on Linux (raw libdbus + StatusNotifierItem), statically linked MSVC build on Windows (`/MT`, `/O1 /Os`). Expected footprint is single-digit MB — **formal measurements are pending**; reproduce with:
@@ -98,6 +119,10 @@ Measured on Windows 11 (10.0.26300) x64, idle tray, no devices connected:
 | `batt-tray-linux-rust` | Linux | _pending Linux test_ | — | _pending_ |
 
 Reproduce on Windows: Task Manager → Details → `batt-tray-win-*.exe` → Memory (or `Get-Process batt-tray-win-rust | select WorkingSet64`). On Linux: `/usr/bin/time -v batt-tray-linux-cpp` → "Maximum resident set size".
+
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Supported devices
 
