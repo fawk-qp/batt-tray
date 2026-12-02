@@ -1498,7 +1498,7 @@ pub unsafe fn scan_vendor_hid_devices(out: &mut [DeviceState; 3]) {
     });
 }
 
-unsafe fn attach_and_write_stdout(text: &str) {
+pub(crate) unsafe fn attach_and_write_stdout(text: &str) {
     let mut out_h = GetStdHandle(STD_OUTPUT_HANDLE);
     if out_h.is_null() || out_h == INVALID_HANDLE_VALUE || GetFileType(out_h) == 0 {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);

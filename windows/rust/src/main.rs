@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod alert_tracker;
+mod cli;
 mod device;
 mod history;
 mod icon;
@@ -286,12 +287,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|a| a == "--dump-hid") {
-        unsafe {
-            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-            vendor_hid::dump_hid_devices();
+    let action = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(action) => action,
+        Err(error) => unsafe {
+            vendor_hid::attach_and_write_stdout(&format!("Error: {error}\n"));
+            std::process::exit(2);
+        },
+    };
+    match action {
+        cli::CliAction::Tray => {}
+        cli::CliAction::DumpHid => {
+            unsafe {
+                SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+                vendor_hid::dump_hid_devices();
+            }
+            return;
         }
-        return;
+        cli::CliAction::Snapshots(options) => {
+            let exit_code = cli::run_snapshots(&options);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return;
+        }
     }
 
     unsafe {

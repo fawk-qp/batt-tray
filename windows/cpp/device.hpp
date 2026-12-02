@@ -55,3 +55,6 @@ bool NamesMatchAudio(const std::wstring& devName, const std::wstring& audioEndpo
 DeviceKind ClassifyDevice(const std::wstring& name, const std::wstring& pnpClass = L"", uint32_t cod = 0);
 void StoreCandidate(std::array<DeviceState, 3>& out, DeviceKind kind, const DeviceEntry& entry);
 void FinalizeDevices(std::array<DeviceState, 3>& out);
+std::string ToUtf8(const std::wstring& text);
+std::string FormatJson(const std::array<DeviceState, 3>& states, const std::wstring& filter = L"");
+std::wstring FormatText(const std::array<DeviceState, 3>& states, const std::wstring& filter = L"");

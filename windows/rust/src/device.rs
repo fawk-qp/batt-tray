@@ -234,3 +234,187 @@ pub fn finalize_devices(out: &mut [DeviceState; 3]) {
         slot.charging = slot.items[0].charging;
     }
 }
+
+fn slot_id(index: usize) -> &'static str {
+    ["mouse", "keyboard", "headphones"][index]
+}
+
+fn slot_display_name(index: usize) -> &'static str {
+    ["Mouse", "Keyboard", "Headphones"][index]
+}
+
+fn state_matches_filter(index: usize, state: &DeviceState, filter: Option<&str>) -> bool {
+    let Some(raw_filter) = filter else {
+        return true;
+    };
+    let needle = raw_filter.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    slot_id(index).contains(&needle) || state.name.to_lowercase().contains(&needle)
+}
+
+fn escape_json(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0C}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch <= '\u{1F}' || ch.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub fn format_json(states: &[DeviceState; 3], filter: Option<&str>) -> String {
+    let mut output = String::from("{\"devices\":[");
+    let mut first = true;
+    for (index, state) in states.iter().enumerate() {
+        if !state_matches_filter(index, state, filter) {
+            continue;
+        }
+        if !first {
+            output.push(',');
+        }
+        first = false;
+        output.push_str("{\"slot\":\"");
+        output.push_str(slot_id(index));
+        output.push_str("\",\"name\":\"");
+        output.push_str(&escape_json(&state.name));
+        output.push_str("\",\"percent\":");
+        if state.online && (0..=100).contains(&state.percent) {
+            output.push_str(&state.percent.to_string());
+        } else {
+            output.push_str("null");
+        }
+        output.push_str(",\"online\":");
+        output.push_str(if state.online { "true" } else { "false" });
+        output.push_str(",\"charging\":");
+        output.push_str(if state.charging { "true" } else { "false" });
+        output.push('}');
+    }
+    output.push_str("]}");
+    output
+}
+
+pub fn format_text(states: &[DeviceState; 3], filter: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    for (index, state) in states.iter().enumerate() {
+        if !state_matches_filter(index, state, filter) {
+            continue;
+        }
+        if !state.online {
+            lines.push(format!("{}: offline", slot_id(index)));
+            continue;
+        }
+        let name = if state.name.is_empty() {
+            slot_display_name(index)
+        } else {
+            &state.name
+        };
+        let percent = if (0..=100).contains(&state.percent) {
+            format!("{}%", state.percent)
+        } else {
+            "unknown battery".to_string()
+        };
+        lines.push(format!(
+            "{}: {} | {} | online | {}",
+            slot_id(index),
+            name,
+            percent,
+            if state.charging { "charging" } else { "discharging" }
+        ));
+    }
+    if lines.is_empty() {
+        "No devices match the filter.".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_states() -> [DeviceState; 3] {
+        let mut states: [DeviceState; 3] = Default::default();
+        states[0].name = "Razer Viper".to_string();
+        states[0].percent = 87;
+        states[0].online = true;
+        states[0].charging = false;
+        states[2].name = "AirPods 🎧".to_string();
+        states[2].percent = 55;
+        states[2].online = true;
+        states[2].charging = true;
+        states
+    }
+
+    #[test]
+    fn json_has_stable_schema_and_offline_null_percent() {
+        let json = format_json(&demo_states(), None);
+        assert_eq!(
+            json,
+            "{\"devices\":["
+                .to_string()
+                + "{\"slot\":\"mouse\",\"name\":\"Razer Viper\",\"percent\":87,\"online\":true,\"charging\":false},"
+                + "{\"slot\":\"keyboard\",\"name\":\"\",\"percent\":null,\"online\":false,\"charging\":false},"
+                + "{\"slot\":\"headphones\",\"name\":\"AirPods 🎧\",\"percent\":55,\"online\":true,\"charging\":true}"
+                + "]}"
+        );
+    }
+
+    #[test]
+    fn json_escapes_control_characters_without_losing_unicode() {
+        assert_eq!(
+            escape_json("quote\" backslash\\ newline\n tab\t ctrl\u{1} 🎧"),
+            "quote\\\" backslash\\\\ newline\\n tab\\t ctrl\\u0001 🎧"
+        );
+    }
+
+    #[test]
+    fn filter_matches_slot_and_name_case_insensitively() {
+        let states = demo_states();
+        assert!(format_json(&states, Some("VIPER")).contains("Razer Viper"));
+        assert!(format_json(&states, Some("KEYBOARD")).contains("\"slot\":\"keyboard\""));
+        assert!(format_json(&states, Some("pods")).contains("AirPods"));
+        assert_eq!(format_json(&states, Some("missing")), "{\"devices\":[]}");
+    }
+
+    #[test]
+    fn private_device_identifiers_never_reach_json() {
+        let mut states = demo_states();
+        states[0].items.push(DeviceEntry {
+            key: "private-key".to_string(),
+            name: "Razer Viper".to_string(),
+            container_id: "private-container".to_string(),
+            bth_addr: 0xAABBCCDDEEFF,
+            percent: 87,
+            charging: false,
+            active_audio: false,
+            connected: true,
+        });
+
+        let json = format_json(&states, None);
+        assert!(!json.contains("private-key"));
+        assert!(!json.contains("private-container"));
+        assert!(!json.contains("AABBCCDDEEFF"));
+        assert!(!json.contains("187723572702975"));
+    }
+
+    #[test]
+    fn text_snapshots_are_readable_and_filter_empty_results() {
+        let text = format_text(&demo_states(), None);
+        assert!(text.contains("mouse: Razer Viper | 87% | online | discharging"));
+        assert!(text.contains("keyboard: offline"));
+        assert!(text.contains("headphones: AirPods 🎧 | 55% | online | charging"));
+        assert_eq!(format_text(&demo_states(), Some("missing")), "No devices match the filter.");
+    }
+}

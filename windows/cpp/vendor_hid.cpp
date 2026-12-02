@@ -872,6 +872,10 @@ void AttachAndWriteStdout(const std::string& text) {
 
 } // namespace
 
+void WriteCliStdout(const std::string& text) {
+    AttachAndWriteStdout(text);
+}
+
 void ResetVendorHidNegativeCache() {
     {
         std::lock_guard<std::mutex> lk(g_negCacheMtx);

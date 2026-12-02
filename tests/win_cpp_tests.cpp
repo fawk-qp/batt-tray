@@ -1,11 +1,14 @@
 #include "alert_tracker.hpp"
+#include "cli.hpp"
 #include "device.hpp"
 #include "tray.hpp"
 #include "vendor_hid.hpp"
 
 #include <array>
 #include <cassert>
+#include <cwchar>
 #include <string>
+#include <vector>
 
 static void TestAlertTracker() {
     AlertTracker t;
@@ -148,11 +151,144 @@ static void TestCustomDevicesTsvParser() {
     assert(specs[2].hidppReceiver == 1);
 }
 
+static std::array<DeviceState, 3> DemoStates() {
+    std::array<DeviceState, 3> states{};
+    states[0].name = L"Razer Viper";
+    states[0].percent = 87;
+    states[0].online = true;
+    states[0].charging = false;
+    states[2].name = L"AirPods 🎧";
+    states[2].percent = 55;
+    states[2].online = true;
+    states[2].charging = true;
+    return states;
+}
+
+static void TestJsonFormattingAndFiltering() {
+    const auto states = DemoStates();
+    assert(ToUtf8(L"").empty());
+    assert(ToUtf8(L"Мышь 🎧") == "\xD0\x9C\xD1\x8B\xD1\x88\xD1\x8C \xF0\x9F\x8E\xA7");
+
+    const std::string json = FormatJson(states);
+    const std::string expected =
+        "{\"devices\":["
+        "{\"slot\":\"mouse\",\"name\":\"Razer Viper\",\"percent\":87,\"online\":true,\"charging\":false},"
+        "{\"slot\":\"keyboard\",\"name\":\"\",\"percent\":null,\"online\":false,\"charging\":false},"
+        "{\"slot\":\"headphones\",\"name\":\"AirPods 🎧\",\"percent\":55,\"online\":true,\"charging\":true}"
+        "]}";
+    assert(json == expected);
+
+    assert(FormatJson(states, L"VIPER").find("Razer Viper") != std::string::npos);
+    assert(FormatJson(states, L"KEYBOARD").find("\"slot\":\"keyboard\"") != std::string::npos);
+    assert(FormatJson(states, L"pods").find("AirPods") != std::string::npos);
+    assert(FormatJson(states, L"missing") == "{\"devices\":[]}");
+
+    auto edgeStates = states;
+    edgeStates[1].online = false;
+    edgeStates[1].percent = 42;
+    edgeStates[2].name.clear();
+    edgeStates[2].percent = -1;
+    edgeStates[2].charging = false;
+    const std::string edgeJson = FormatJson(edgeStates, L"keyboard");
+    assert(edgeJson == "{\"devices\":[{\"slot\":\"keyboard\",\"name\":\"\",\"percent\":null,\"online\":false,\"charging\":false}]}");
+    const std::string unknownPctJson = FormatJson(edgeStates, L"headphones");
+    assert(unknownPctJson == "{\"devices\":[{\"slot\":\"headphones\",\"name\":\"\",\"percent\":null,\"online\":true,\"charging\":false}]}");
+    assert(FormatText(edgeStates, L"headphones") == L"headphones: Headphones | unknown battery | online | discharging");
+
+    const std::wstring text = FormatText(states);
+    assert(text.find(L"mouse: Razer Viper | 87% | online | discharging") != std::wstring::npos);
+    assert(text.find(L"keyboard: offline") != std::wstring::npos);
+    assert(text.find(L"headphones: AirPods 🎧 | 55% | online | charging") != std::wstring::npos);
+    assert(FormatText(states, L"missing") == L"No devices match the filter.");
+}
+
+static void TestJsonEscapingAndPrivacy() {
+    std::array<DeviceState, 3> states{};
+    states[0].name = L"quote\" backslash\\ newline\n tab\t ctrl\x1";
+    states[0].percent = 80;
+    states[0].online = true;
+    states[0].items.push_back(DeviceEntry{
+        L"private-key", L"private-name", L"private-container", 0xAABBCCDDEEFF,
+        80, false, false, true
+    });
+
+    const std::string json = FormatJson(states);
+    assert(json.find("quote\\\"") != std::string::npos);
+    assert(json.find("backslash\\\\") != std::string::npos);
+    assert(json.find("newline\\n") != std::string::npos);
+    assert(json.find("tab\\t") != std::string::npos);
+    assert(json.find("ctrl\\u0001") != std::string::npos);
+    assert(json.find("private-key") == std::string::npos);
+    assert(json.find("private-name") == std::string::npos);
+    assert(json.find("private-container") == std::string::npos);
+    assert(json.find("AABBCCDDEEFF") == std::string::npos);
+    assert(FormatJson(states, L"private-key") == "{\"devices\":[]}");
+    assert(FormatJson(states, L"private-name") == "{\"devices\":[]}");
+    assert(FormatJson(states, L"private-container") == "{\"devices\":[]}");
+    assert(FormatText(states, L"private-container") == L"No devices match the filter.");
+}
+
+static void TestCliParser() {
+    auto result = ParseCliArgs({});
+    assert(result.action == CliAction::Tray);
+    assert(result.error.empty());
+
+    result = ParseCliArgs({L"--dump-hid"});
+    assert(result.action == CliAction::DumpHid);
+    assert(result.error.empty());
+
+    result = ParseCliArgs({L"--json"});
+    assert(result.action == CliAction::Snapshots);
+    assert(result.options.json && !result.options.watch);
+    assert(result.options.intervalSeconds == 5);
+
+    result = ParseCliArgs({L"--watch", L"--json", L"--device", L"  MoUsE  "});
+    assert(result.action == CliAction::Snapshots);
+    assert(result.options.json && result.options.watch);
+    assert(result.options.intervalSeconds == 5);
+    assert(result.options.device == L"MoUsE");
+
+    for (const wchar_t* value : {L"1", L"60", L"3600"}) {
+        result = ParseCliArgs({L"--watch", value});
+        assert(result.action == CliAction::Snapshots);
+        assert(result.options.watch && !result.options.json);
+        assert(result.options.intervalSeconds == static_cast<uint32_t>(std::wcstoul(value, nullptr, 10)));
+    }
+
+    const std::array<std::vector<std::wstring>, 18> invalid{{
+        {L"--watch", L"0"},
+        {L"--watch", L"3601"},
+        {L"--watch", L"-1"},
+        {L"--watch", L"1.5"},
+        {L"--watch", L"abc"},
+        {L"--watch", L""},
+        {L"--device"},
+        {L"--device", L""},
+        {L"--device", L"   "},
+        {L"--device", L"--json"},
+        {L"--device", L"mouse"},
+        {L"--json", L"--json"},
+        {L"--watch", L"--watch"},
+        {L"--json", L"--dump-hid"},
+        {L"--interval", L"2"},
+        {L"positional"},
+        {L"--unknown"},
+        {L"--watch", L"999999999999999999999"},
+    }};
+    for (const auto& args : invalid) {
+        result = ParseCliArgs(args);
+        assert(!result.error.empty());
+    }
+}
+
 int main() {
     TestAlertTracker();
     TestSanitizeDeviceText();
     TestComputeSlotVisibility();
     TestCompx20Parser();
     TestCustomDevicesTsvParser();
+    TestJsonFormattingAndFiltering();
+    TestJsonEscapingAndPrivacy();
+    TestCliParser();
     return 0;
 }

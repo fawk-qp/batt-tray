@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -25,6 +26,50 @@ bool StripSuffixI(std::wstring& s, const wchar_t* suffix) {
         s = Trim(std::move(s));
     }
     return true;
+}
+
+const wchar_t* SlotId(size_t index) {
+    static constexpr const wchar_t* kIds[] = {L"mouse", L"keyboard", L"headphones"};
+    return kIds[index];
+}
+
+const wchar_t* SlotDisplayName(size_t index) {
+    static constexpr const wchar_t* kNames[] = {L"Mouse", L"Keyboard", L"Headphones"};
+    return kNames[index];
+}
+
+bool MatchesFilter(size_t index, const DeviceState& state, const std::wstring& filter) {
+    const std::wstring needle = ToLower(Trim(filter));
+    if (needle.empty()) return true;
+    const std::wstring id = SlotId(index);
+    return id.find(needle) != std::wstring::npos ||
+           ToLower(state.name).find(needle) != std::wstring::npos;
+}
+
+void AppendJsonEscaped(std::wstring& output, const std::wstring& raw) {
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    for (const wchar_t ch : raw) {
+        switch (ch) {
+            case L'\"': output += L"\\\""; break;
+            case L'\\': output += L"\\\\"; break;
+            case L'\b': output += L"\\b"; break;
+            case L'\f': output += L"\\f"; break;
+            case L'\n': output += L"\\n"; break;
+            case L'\r': output += L"\\r"; break;
+            case L'\t': output += L"\\t"; break;
+            default:
+                if (ch <= 0x1F || (ch >= 0x7F && ch <= 0x9F)) {
+                    output += L"\\u";
+                    output.push_back(kHex[(ch >> 12) & 0xF]);
+                    output.push_back(kHex[(ch >> 8) & 0xF]);
+                    output.push_back(kHex[(ch >> 4) & 0xF]);
+                    output.push_back(kHex[ch & 0xF]);
+                } else {
+                    output.push_back(ch);
+                }
+                break;
+        }
+    }
 }
 
 } // namespace
@@ -195,4 +240,70 @@ void FinalizeDevices(std::array<DeviceState, 3>& out) {
         slot.percent = slot.items.front().percent;
         slot.charging = slot.items.front().charging;
     }
+}
+
+std::string ToUtf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int inputSize = static_cast<int>(text.size());
+    const int required = WideCharToMultiByte(CP_UTF8, 0, text.data(), inputSize, nullptr, 0, nullptr, nullptr);
+    if (required <= 0) throw std::runtime_error("Failed to encode device state as UTF-8.");
+    std::string output(static_cast<size_t>(required), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), inputSize, output.data(), required, nullptr, nullptr);
+    if (written != required) throw std::runtime_error("Failed to encode device state as UTF-8.");
+    return output;
+}
+
+std::string FormatJson(const std::array<DeviceState, 3>& states, const std::wstring& filter) {
+    std::wstring json = L"{\"devices\":[";
+    bool first = true;
+    for (size_t index = 0; index < states.size(); ++index) {
+        const auto& state = states[index];
+        if (!MatchesFilter(index, state, filter)) continue;
+        if (!first) json.push_back(L',');
+        first = false;
+        json += L"{\"slot\":\"";
+        json += SlotId(index);
+        json += L"\",\"name\":\"";
+        AppendJsonEscaped(json, state.name);
+        json += L"\",\"percent\":";
+        if (state.online && state.percent >= 0 && state.percent <= 100) {
+            json += std::to_wstring(state.percent);
+        } else {
+            json += L"null";
+        }
+        json += L",\"online\":";
+        json += state.online ? L"true" : L"false";
+        json += L",\"charging\":";
+        json += state.charging ? L"true" : L"false";
+        json.push_back(L'}');
+    }
+    json += L"]}";
+    return ToUtf8(json);
+}
+
+std::wstring FormatText(const std::array<DeviceState, 3>& states, const std::wstring& filter) {
+    std::vector<std::wstring> lines;
+    for (size_t index = 0; index < states.size(); ++index) {
+        const auto& state = states[index];
+        if (!MatchesFilter(index, state, filter)) continue;
+        if (!state.online) {
+            lines.push_back(std::wstring(SlotId(index)) + L": offline");
+            continue;
+        }
+        const std::wstring name = state.name.empty() ? SlotDisplayName(index) : state.name;
+        const std::wstring percent = state.percent >= 0 && state.percent <= 100
+            ? std::to_wstring(state.percent) + L"%"
+            : L"unknown battery";
+        lines.push_back(
+            std::wstring(SlotId(index)) + L": " + name + L" | " + percent +
+            (state.charging ? L" | online | charging" : L" | online | discharging"));
+    }
+    if (lines.empty()) return L"No devices match the filter.";
+    std::wstring output;
+    for (size_t index = 0; index < lines.size(); ++index) {
+        if (index != 0) output.push_back(L'\n');
+        output += lines[index];
+    }
+    return output;
 }

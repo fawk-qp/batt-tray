@@ -239,3 +239,4 @@ inline std::vector<CustomDeviceSpec> ParseCustomDevicesTsv(const std::string& ra
 void ScanVendorHidDevices(std::array<DeviceState, 3>& out);
 void DumpHidDevices();
 void ResetVendorHidNegativeCache();
+void WriteCliStdout(const std::string& text);

@@ -49,6 +49,25 @@ systemctl --user enable --now batt-tray
 
 Flags: `--hide-offline` marks disconnected devices as passive instead of dropping them, `--no-notify` disables low-battery desktop notifications, `--airpods-ble` opts in to unpaired Apple Continuity BLE battery beacons on Linux, `--demo` runs on synthetic data without touching hardware or D-Bus.
 
+## Windows CLI & scripting
+
+Launching `batt-tray-win-cpp.exe` or `batt-tray-win-rust.exe` with no arguments starts the silent Windows tray application. Passing snapshot or diagnostic flags runs in CLI mode without touching an active tray instance:
+
+- `--json` — print a single UTF-8 JSON snapshot to stdout (`percent` is `null` when offline or unavailable; internal device keys, container IDs, and Bluetooth addresses are omitted).
+- `--watch [seconds]` — stream text snapshots continuously (or newline-delimited JSON with `--json`) every `1`–`3600` seconds (default `5`).
+- `--device <filter>` — filter output by a case-insensitive substring of the slot (`mouse`, `keyboard`, `headphones`) or sanitized device name (requires `--json` or `--watch`).
+- `--dump-hid` — inspect vendor HID interfaces (`VID`/`PID`/usage pages) for custom `%LOCALAPPDATA%\BattTray\devices.tsv` mappings.
+
+Verified Windows output examples:
+
+```powershell
+> batt-tray-win-cpp.exe --json
+{"devices":[{"slot":"mouse","name":"ATK Mouse 8K Dongle","percent":55,"online":true,"charging":false},{"slot":"keyboard","name":"2.4G Wireless Receiver","percent":100,"online":true,"charging":false},{"slot":"headphones","name":"","percent":null,"online":false,"charging":false}]}
+
+> batt-tray-win-rust.exe --json --device mouse
+{"devices":[{"slot":"mouse","name":"ATK Mouse 8K Dongle","percent":55,"online":true,"charging":false}]}
+```
+
 ## Releases
 
 Pushing a `v*` tag builds all four binaries and publishes them with `SHA256SUMS.txt` plus a build provenance attestation. Check a download with:

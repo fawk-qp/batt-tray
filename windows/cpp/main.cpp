@@ -1,3 +1,4 @@
+#include "cli.hpp"
 #include "icon.hpp"
 #include "scanner.hpp"
 #include "tray.hpp"
@@ -9,6 +10,7 @@
 #include <shellapi.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
@@ -318,28 +320,62 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool HasCliFlag(const wchar_t* flag) {
+std::vector<std::wstring> GetCliArgs() {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return false;
-    bool found = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::wcscmp(argv[i], flag) == 0) {
-            found = true;
-            break;
+    if (!argv) return {};
+    std::vector<std::wstring> args;
+    if (argc > 1) {
+        args.reserve(static_cast<size_t>(argc - 1));
+        for (int i = 1; i < argc; ++i) {
+            args.emplace_back(argv[i]);
         }
     }
     LocalFree(argv);
-    return found;
+    return args;
+}
+
+int RunSnapshots(const CliOptions& options) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(comHr)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Failed to initialize COM: 0x%08lX\n",
+                      static_cast<unsigned long>(comHr));
+        WriteCliStdout(buf);
+        return 1;
+    }
+
+    for (;;) {
+        const auto states = ScanAllDevices();
+        std::string output = options.json
+            ? FormatJson(states, options.device)
+            : ToUtf8(FormatText(states, options.device));
+        output.push_back('\n');
+        WriteCliStdout(output);
+        if (!options.watch) break;
+        Sleep(options.intervalSeconds * 1000u);
+    }
+
+    CoUninitialize();
+    return 0;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    if (HasCliFlag(L"--dump-hid")) {
+    const CliParseResult cli = ParseCliArgs(GetCliArgs());
+    if (!cli.error.empty()) {
+        WriteCliStdout("Error: " + ToUtf8(cli.error) + "\n");
+        return 2;
+    }
+    if (cli.action == CliAction::DumpHid) {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         DumpHidDevices();
         return 0;
+    }
+    if (cli.action == CliAction::Snapshots) {
+        return RunSnapshots(cli.options);
     }
 
     ApplyProcessHardeningAndEcoMode();
