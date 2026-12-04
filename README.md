@@ -1,8 +1,8 @@
+<img src="./assets/banner.svg" alt="" width="100%" />
+
 # batt-tray
 
 batt-tray shows wireless mouse, keyboard, and headphone battery levels in the Windows or Linux tray, with one icon per device type.
-
-<img src="./assets/banner.svg" alt="" width="100%" />
 
 [![MIT license](https://img.shields.io/badge/license-MIT-242424?style=flat-square&labelColor=111111)](LICENSE)
 
