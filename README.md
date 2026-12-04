@@ -1,10 +1,22 @@
-<img src="./assets/banner.svg" alt="" width="100%" />
+<p align="center">
+  <img src="./assets/banner.svg" alt="batt-tray v1.4.0 — Native Windows and Linux Peripheral Battery Monitor" width="100%" />
+</p>
 
 # batt-tray
 
 batt-tray shows wireless mouse, keyboard, and headphone battery levels in the Windows or Linux tray, with one icon per device type.
 
-[![MIT license](https://img.shields.io/badge/license-MIT-242424?style=flat-square&labelColor=111111)](LICENSE)
+<p align="center">
+  <a href="https://github.com/fawk-qp/batt-tray/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/fawk-qp/batt-tray/build.yml?branch=main&style=flat-square&label=CI&labelColor=0B0E14&color=141A24" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/Rust%20%2B%20C%2B%2B17-Native-141A24?style=flat-square&labelColor=0B0E14&logo=rust&logoColor=F2F4F8" alt="Rust + C++17" />
+  <img src="https://img.shields.io/badge/Win32%20%2F%20libdbus-HID%20%2B%20BLE-141A24?style=flat-square&labelColor=0B0E14&logo=bluetooth&logoColor=F2F4F8" alt="Win32 / libdbus HID + BLE" />
+  <img src="https://img.shields.io/badge/Win%20x64-273.5%20KiB-141A24?style=flat-square&labelColor=0B0E14" alt="Win x64 273.5 KiB" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141A24?style=flat-square&labelColor=0B0E14" alt="MIT license" /></a>
+</p>
+
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
 
 From a Windows build with CLI support, run this in PowerShell:
 
@@ -87,6 +99,10 @@ Use `--dump-hid` to find VID/PID values and [the example TSV](packaging/devices.
 </details>
 
 The tray warns at 15% and again at 5%. Disconnected devices are kept in local `history.tsv`; you can hide or remove them from the tray menu.
+
+<p align="center">
+  <img src="./assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Build and test
 
